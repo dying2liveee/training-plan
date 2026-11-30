@@ -1,0 +1,153 @@
+@import "tailwindcss";
+
+:root {
+  --bg-base: #121214;
+  --bg-elevated: #161618;
+  --bg-input: #141416;
+  --surface: #1E1E22;
+  --surface-hover: #26262B;
+  --surface-alt: #1A1A1E;
+  --border-subtle: #323238;
+  --border-muted: #2A2A30;
+  --text-primary: #E4E4E7;
+  --text-secondary: #C4C4CC;
+  --text-muted: #A1A1AA;
+  --text-faint: #71717A;
+  --btn-primary-bg: #E4E4E7;
+  --btn-primary-text: #121214;
+  --chart-grid: #2A2A30;
+  --chart-tooltip-bg: #161618;
+}
+
+html.light {
+  --bg-base: #F4F4F6;
+  --bg-elevated: #FFFFFF;
+  --bg-input: #F8F8FA;
+  --surface: #FFFFFF;
+  --surface-hover: #ECECF0;
+  --surface-alt: #F9F9FB;
+  --border-subtle: #D4D4DC;
+  --border-muted: #E4E4EA;
+  --text-primary: #18181B;
+  --text-secondary: #3F3F46;
+  --text-muted: #52525B;
+  --text-faint: #71717A;
+  --btn-primary-bg: #18181B;
+  --btn-primary-text: #FAFAFA;
+  --chart-grid: #E4E4EA;
+  --chart-tooltip-bg: #FFFFFF;
+}
+
+@theme {
+  --color-bg-base: var(--bg-base);
+  --color-bg-elevated: var(--bg-elevated);
+  --color-bg-input: var(--bg-input);
+  --color-surface: var(--surface);
+  --color-surface-hover: var(--surface-hover);
+  --color-surface-alt: var(--surface-alt);
+  --color-border-subtle: var(--border-subtle);
+  --color-border-muted: var(--border-muted);
+  --color-text-primary: var(--text-primary);
+  --color-text-secondary: var(--text-secondary);
+  --color-text-muted: var(--text-muted);
+  --color-text-faint: var(--text-faint);
+  --color-btn-primary-bg: var(--btn-primary-bg);
+  --color-btn-primary-text: var(--btn-primary-text);
+  --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "SF Pro Display", "Inter", system-ui, sans-serif;
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+    background-color: var(--bg-base);
+    color: var(--text-primary);
+    font-family: var(--font-sans);
+    -webkit-tap-highlight-color: transparent;
+    overscroll-behavior-y: none;
+  }
+
+  /* Prevent iOS Safari auto-zoom on form inputs */
+  input,
+  select,
+  textarea {
+    font-size: 16px;
+  }
+
+  input[type="number"]::-webkit-inner-spin-button,
+  input[type="number"]::-webkit-outer-spin-button {
+    -webkit-appearance: none;
+    margin: 0;
+  }
+
+  input[type="number"] {
+    -moz-appearance: textfield;
+  }
+}
+
+/* iOS safe-area helpers (in components layer so responsive utilities like md:pb-10 always override) */
+@layer components {
+  .pt-safe {
+    padding-top: env(safe-area-inset-top, 0px);
+  }
+
+  .pb-safe {
+    padding-bottom: env(safe-area-inset-bottom, 0px);
+  }
+
+  .pb-nav-safe {
+    padding-bottom: calc(5.5rem + env(safe-area-inset-bottom, 0px));
+  }
+
+  .bottom-nav-offset {
+    bottom: calc(4.25rem + env(safe-area-inset-bottom, 0px));
+  }
+}
+
+/* Custom sleek range slider */
+input[type="range"].dark-slider {
+  -webkit-appearance: none;
+  appearance: none;
+  height: 6px;
+  border-radius: 9999px;
+  background: var(--border-subtle);
+  outline: none;
+}
+
+input[type="range"].dark-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 24px;
+  height: 24px;
+  border-radius: 9999px;
+  background: var(--text-primary);
+  border: 2px solid var(--bg-base);
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.35);
+  cursor: pointer;
+}
+
+input[type="range"].dark-slider::-moz-range-thumb {
+  width: 24px;
+  height: 24px;
+  border-radius: 9999px;
+  background: var(--text-primary);
+  border: 2px solid var(--bg-base);
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.35);
+  cursor: pointer;
+}
+
+/* Subtle custom scrollbar */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--border-subtle);
+  border-radius: 9999px;
+}
