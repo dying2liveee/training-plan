@@ -1,11 +1,12 @@
-import type {
-  AppSettings,
-  Exercise,
-  Goal,
-  PeriodizationCycle,
-  ProgramDay,
-  SparringSession,
-  WorkoutSession,
+import {
+  formatRir,
+  type AppSettings,
+  type Exercise,
+  type Goal,
+  type PeriodizationCycle,
+  type ProgramDay,
+  type SparringSession,
+  type WorkoutSession,
 } from '../types/domain';
 import { calculateSetE1RM } from '../domain/e1rm';
 import { db } from './database';
@@ -370,7 +371,7 @@ export async function buildWorkoutsCsv(delimiter: ';' | ',' = ';'): Promise<stri
           cellText(handLabel),
           cellNum(set.weight),
           cellNum(set.reps),
-          cellNum(set.rir),
+          cellText(set.rir !== null ? formatRir(set.rir) : ''),
           cellText(set.tags.strap ? 'Да' : ''),
           cellText(set.tags.static ? 'Да' : ''),
           cellText(set.tags.warmup ? 'Да' : ''),

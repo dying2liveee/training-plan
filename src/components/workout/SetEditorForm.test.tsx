@@ -104,4 +104,77 @@ describe('SetEditorForm UI behavior', () => {
     await user.click(screen.getByRole('button', { name: 'Разминка' }));
     expect(screen.getByText(/RIR \(в запасе\)/i)).toBeInTheDocument();
   });
+
+  it('supports RIR 5+ without 1RM preview and submits rir=5', async () => {
+    const user = userEvent.setup();
+    const onSubmit = vi.fn();
+
+    render(
+      <SetEditorForm
+        exercise={bench}
+        hand="both"
+        roundingStep={2.5}
+        bodyweightKg={85}
+        onSubmit={onSubmit}
+      />,
+    );
+
+    await user.type(screen.getByLabelText('Вес'), '60');
+    await user.type(screen.getByLabelText('Повторения'), '8');
+    await user.click(screen.getByRole('button', { name: '5+' }));
+
+    expect(screen.getByText(/без расчёта 1ПМ/i)).toBeInTheDocument();
+    expect(screen.queryByText(/1ПМ ≈/i)).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: /Записать подход/i }));
+    expect(onSubmit).toHaveBeenCalledWith({
+      weight: 60,
+      reps: 8,
+      rir: 5,
+      tags: { strap: false, static: false, warmup: false },
+    });
+  });
+
+  it('prefills defaultValues and submits applyToBothHands when dual-hand checkbox is checked', async () => {
+    const user = userEvent.setup();
+    const onSubmit = vi.fn();
+    const uniExercise: Exercise = {
+      ...bench,
+      id: 'ex-pronation',
+      name: 'Пронация с ремнём',
+      laterality: 'unilateral',
+      manualStart1RM: null,
+      manualStart1RMRight: 40,
+      manualStart1RMLeft: 38,
+    };
+
+    render(
+      <SetEditorForm
+        exercise={uniExercise}
+        hand="right"
+        roundingStep={1.25}
+        bodyweightKg={85}
+        defaultValues={{ weight: 32.5, reps: 8 }}
+        allowDuplicateToOtherHand
+        onSubmit={onSubmit}
+      />,
+    );
+
+    expect((screen.getByLabelText('Вес') as HTMLInputElement).value).toBe('32.5');
+    expect((screen.getByLabelText('Повторения') as HTMLInputElement).value).toBe('8');
+
+    const checkbox = screen.getByRole('checkbox');
+    await user.click(checkbox);
+    await user.click(screen.getByRole('button', { name: /Записать на обе руки/i }));
+
+    expect(onSubmit).toHaveBeenCalledWith(
+      {
+        weight: 32.5,
+        reps: 8,
+        rir: null,
+        tags: { strap: false, static: false, warmup: false },
+      },
+      { applyToBothHands: true },
+    );
+  });
 });

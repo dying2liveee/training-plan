@@ -141,10 +141,14 @@ describe('e1rm multi-formula engine', () => {
 });
 
 describe('strict 1RM filtering rules', () => {
-  it('excludes sets where RIR is null (not specified)', () => {
+  it('excludes sets where RIR is null (not specified) or 5+ (light set)', () => {
     const noRirSet = makeSet({ rir: null });
+    const lightSet = makeSet({ rir: 5, weight: 60, reps: 10 });
     expect(isSetEligibleFor1RM(noRirSet, benchExercise)).toBe(false);
     expect(calculateSetE1RM(noRirSet, benchExercise)).toBeNull();
+    expect(isSetEligibleFor1RM(lightSet, benchExercise)).toBe(false);
+    expect(calculateSetE1RM(lightSet, benchExercise)).toBeNull();
+    expect(isHighRepEstimate(12, 5)).toBe(false);
   });
 
   it('excludes sets with strap (Лямка), static (Статика), or warmup (Разминка) tags', () => {

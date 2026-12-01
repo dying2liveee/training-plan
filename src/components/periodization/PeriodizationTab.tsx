@@ -27,11 +27,12 @@ import {
 } from '../../domain/periodization';
 import type { AppDataState } from '../../hooks/useAppData';
 import { useDebouncedCallback } from '../../hooks/useDebouncedCallback';
-import type {
-  Exercise,
-  ExercisePeriodizationOverride,
-  PeriodizationCycle,
-  PeriodizationWeek,
+import {
+  formatRir,
+  type Exercise,
+  type ExercisePeriodizationOverride,
+  type PeriodizationCycle,
+  type PeriodizationWeek,
 } from '../../types/domain';
 import { BottomSheet } from '../common/BottomSheet';
 import { ConfirmSheet } from '../common/ConfirmSheet';
@@ -533,7 +534,7 @@ export function PeriodizationTab({ data, onNotify }: PeriodizationTabProps) {
                         {rx.week.effectiveSets} × {repsText} повт.
                         {rx.week.targetRir !== null && (
                           <span className="ml-1 text-[11px] font-normal text-text-muted">
-                            (RIR {rx.week.targetRir})
+                            (RIR {formatRir(rx.week.targetRir)})
                           </span>
                         )}
                       </div>

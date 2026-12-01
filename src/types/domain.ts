@@ -155,5 +155,29 @@ export interface AppSettings {
   seededVersion: number;
 }
 
-export const RIR_OPTIONS: Array<number | null> = [null, 0, 0.5, 1, 1.5, 2, 3, 4];
+/** Sentinel numeric value representing "RIR 5+" (light working set, excluded from 1RM calculations). */
+export const RIR_FIVE_PLUS = 5;
+
+export const RIR_OPTIONS: Array<number | null> = [
+  null,
+  0,
+  0.5,
+  1,
+  1.5,
+  2,
+  3,
+  4,
+  RIR_FIVE_PLUS,
+];
+
+export function isRirExcludedFrom1RM(rir: number | null | undefined): boolean {
+  return rir === null || rir === undefined || !Number.isFinite(rir) || rir >= RIR_FIVE_PLUS;
+}
+
+export function formatRir(rir: number | null | undefined): string {
+  if (rir === null || rir === undefined || !Number.isFinite(rir)) return 'Нет';
+  if (rir >= RIR_FIVE_PLUS) return '5+';
+  return String(rir);
+}
+
 export const ROUNDING_STEPS = [0.5, 1, 1.25, 2.5, 5];

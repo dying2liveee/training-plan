@@ -8,15 +8,22 @@ import {
   Plus,
   Trash2,
 } from 'lucide-react';
-import type {
-  Exercise,
-  HandScope,
-  WorkoutSession,
-  WorkoutSet,
+import {
+  formatRir,
+  type Exercise,
+  type HandScope,
+  type WorkoutSession,
+  type WorkoutSet,
 } from '../../types/domain';
 import { calculateSetE1RM } from '../../domain/e1rm';
 import { formatWeight } from '../../domain/periodization';
-import { formatRuDate, isoDateToLocalTimestamp } from '../../domain/analytics';
+import {
+  countExerciseWorkingSets,
+  countSessionWorkingSets,
+  formatRuDate,
+  getLastLoggedWeightAndReps,
+  isoDateToLocalTimestamp,
+} from '../../domain/analytics';
 import { useDebouncedCallback } from '../../hooks/useDebouncedCallback';
 import { BottomSheet } from '../common/BottomSheet';
 import { ConfirmSheet } from '../common/ConfirmSheet';
@@ -82,8 +89,8 @@ export function WorkoutDetailSheet({
 
   if (!session) return null;
 
-  // Count ONLY working sets (exclude warmups!)
-  const workingSetsCount = session.sets.filter((s) => !s.tags.warmup).length;
+  // Count effective working sets (warmups excluded; unilateral R+L pair = 1 set)
+  const workingSetsCount = countSessionWorkingSets(session.sets);
 
   const handleDateChange = (nextDate: string) => {
     if (!nextDate) return;
@@ -137,26 +144,38 @@ export function WorkoutDetailSheet({
     }
   };
 
-  const handleAddSet = (exercise: Exercise, hand: HandScope, draft: SetDraft) => {
-    const newSet: WorkoutSet = {
-      id: `set-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+  const handleAddSet = (
+    exercise: Exercise,
+    hand: HandScope,
+    draft: SetDraft,
+    applyToBothHands = false,
+  ) => {
+    const now = Date.now();
+    const handsToLog: HandScope[] =
+      applyToBothHands && (hand === 'right' || hand === 'left')
+        ? [hand, hand === 'right' ? 'left' : 'right']
+        : [hand];
+
+    const newSets: WorkoutSet[] = handsToLog.map((targetHand, idx) => ({
+      id: `set-${now.toString(36)}-${idx}-${Math.random().toString(36).slice(2, 6)}`,
       exerciseId: exercise.id,
       exerciseNameSnapshot: exercise.name,
-      hand,
+      hand: targetHand,
       weight: draft.weight,
       reps: draft.reps,
       rir: draft.rir,
-      tags: draft.tags,
+      tags: { ...draft.tags },
       bodyweightKg: exercise.includeBodyweight ? session.bodyweightKg : undefined,
-      loggedAt: Date.now(),
-    };
+      loggedAt: now + idx,
+    }));
+
     const nextIds = groupedExerciseIds.includes(exercise.id)
       ? groupedExerciseIds
       : [...groupedExerciseIds, exercise.id];
     onUpdateSession({
       ...session,
       exerciseIds: nextIds,
-      sets: [...session.sets, newSet],
+      sets: [...session.sets, ...newSets],
     });
     setAddingFor(null);
   };
@@ -272,8 +291,20 @@ export function WorkoutDetailSheet({
                 ex?.name ??
                 sets.find((s) => s.exerciseNameSnapshot)?.exerciseNameSnapshot ??
                 'Удалённое упражнение';
-              const exWorkCount = sets.filter((s) => !s.tags.warmup).length;
-              let workIdx = 0;
+              const exWorkCount = countExerciseWorkingSets(sets);
+              const exRightWork = sets.filter(
+                (s) => s.hand === 'right' && !s.tags.warmup,
+              ).length;
+              const exLeftWork = sets.filter(
+                (s) => s.hand === 'left' && !s.tags.warmup,
+              ).length;
+              const isUniEx =
+                ex?.laterality === 'unilateral' || exRightWork > 0 || exLeftWork > 0;
+              const workIdxByHand: Record<HandScope, number> = {
+                both: 0,
+                right: 0,
+                left: 0,
+              };
 
               return (
                 <div
@@ -317,7 +348,15 @@ export function WorkoutDetailSheet({
                     {/* Row 2: Working sets count + Add set buttons (44px+ touch targets) */}
                     <div className="flex items-center justify-between gap-2">
                       <span className="text-xs text-text-muted">
-                        Раб. подходов: <strong className="font-mono text-text-secondary">{exWorkCount}</strong>
+                        Раб. подходов:{' '}
+                        <strong className="font-mono text-text-secondary">
+                          {exWorkCount}
+                        </strong>
+                        {isUniEx && (exRightWork > 0 || exLeftWork > 0) && (
+                          <span className="ml-1.5 font-mono text-[11px] text-text-faint">
+                            (П: {exRightWork} · Л: {exLeftWork})
+                          </span>
+                        )}
                       </span>
 
                       {ex && (
@@ -360,7 +399,8 @@ export function WorkoutDetailSheet({
                     <div className="space-y-1.5">
                       {sets.map((s) => {
                         const isWarmup = s.tags.warmup;
-                        if (!isWarmup) workIdx += 1;
+                        if (!isWarmup) workIdxByHand[s.hand] += 1;
+                        const displaySeq = workIdxByHand[s.hand];
                         const e1rm = ex
                           ? calculateSetE1RM(s, ex, session.bodyweightKg)
                           : null;
@@ -372,7 +412,7 @@ export function WorkoutDetailSheet({
                             <div className="min-w-0 flex-1 text-xs">
                               <div className="flex flex-wrap items-center gap-1.5">
                                 <span className="w-5 font-mono text-[11px] text-text-faint">
-                                  {isWarmup ? 'Р' : `#${workIdx}`}
+                                  {isWarmup ? 'Р' : `#${displaySeq}`}
                                 </span>
                                 {s.hand !== 'both' && (
                                   <span
@@ -393,7 +433,7 @@ export function WorkoutDetailSheet({
                                 </span>
                                 {!isWarmup && s.rir !== null && (
                                   <span className="font-mono text-sky-400">
-                                    RIR {s.rir}
+                                    RIR {formatRir(s.rir)}
                                   </span>
                                 )}
                                 {s.tags.strap && (
@@ -539,14 +579,26 @@ export function WorkoutDetailSheet({
       >
         {addingFor && (
           <SetEditorForm
+            key={`add-${addingFor.exercise.id}-${addingFor.hand}`}
             exercise={addingFor.exercise}
             hand={addingFor.hand}
             roundingStep={addingFor.exercise.customRoundingStep ?? globalRoundingStep}
             bodyweightKg={session.bodyweightKg}
+            defaultValues={getLastLoggedWeightAndReps(
+              session.sets,
+              addingFor.exercise.id,
+              addingFor.hand,
+            )}
+            allowDuplicateToOtherHand={addingFor.exercise.laterality === 'unilateral'}
             submitLabel="Добавить"
             onCancel={() => setAddingFor(null)}
-            onSubmit={(draft) =>
-              handleAddSet(addingFor.exercise, addingFor.hand, draft)
+            onSubmit={(draft, opts) =>
+              handleAddSet(
+                addingFor.exercise,
+                addingFor.hand,
+                draft,
+                opts?.applyToBothHands,
+              )
             }
           />
         )}

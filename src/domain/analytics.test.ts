@@ -3,7 +3,10 @@ import type { Exercise, Goal, WorkoutSession } from '../types/domain';
 import {
   buildWeeklyVolumeSeries,
   compute30DayDelta,
+  countExerciseWorkingSets,
+  countSessionWorkingSets,
   evaluateGoalProgress,
+  getLastLoggedWeightAndReps,
   getPreviousExerciseResult,
   isoDateToLocalTimestamp,
 } from './analytics';
@@ -261,5 +264,95 @@ describe('analytics helpers', () => {
     expect(movedTs).toBeGreaterThan(oldTs);
     expect(new Date(movedTs).getDate()).toBe(20);
     expect(new Date(movedTs).getHours()).toBe(19);
+  });
+
+  it('counts unilateral R+L pairs as 1 working set while counting single-hand work fully and excluding warmups', () => {
+    const makeUniSet = (hand: 'right' | 'left', warmup = false) => ({
+      id: `s-${Math.random()}`,
+      exerciseId: 'ex-wrist',
+      hand,
+      weight: 30,
+      reps: 8,
+      rir: warmup ? null : 2,
+      tags: { strap: false, static: false, warmup },
+      loggedAt: 1000,
+    });
+
+    // R, L, R, L -> 2 working sets (not 4)
+    expect(
+      countExerciseWorkingSets([
+        makeUniSet('right'),
+        makeUniSet('left'),
+        makeUniSet('right'),
+        makeUniSet('left'),
+        makeUniSet('right', true),
+        makeUniSet('left', true),
+      ]),
+    ).toBe(2);
+
+    // Injured left hand: 3 sets on right only -> 3 full working sets
+    expect(
+      countExerciseWorkingSets([
+        makeUniSet('right'),
+        makeUniSet('right'),
+        makeUniSet('right'),
+      ]),
+    ).toBe(3);
+
+    // Session total across 1 bilateral (2 sets) + 1 unilateral (2R + 2L = 2 sets) = 4
+    expect(
+      countSessionWorkingSets([
+        {
+          id: 'b1',
+          exerciseId: 'ex-bench',
+          hand: 'both',
+          weight: 80,
+          reps: 5,
+          rir: 2,
+          tags: { strap: false, static: false, warmup: false },
+          loggedAt: 1000,
+        },
+        {
+          id: 'b2',
+          exerciseId: 'ex-bench',
+          hand: 'both',
+          weight: 80,
+          reps: 5,
+          rir: 2,
+          tags: { strap: false, static: false, warmup: false },
+          loggedAt: 1001,
+        },
+        makeUniSet('right'),
+        makeUniSet('left'),
+        makeUniSet('right'),
+        makeUniSet('left'),
+      ]),
+    ).toBe(4);
+  });
+
+  it('prefills last logged weight and reps for matching hand or falls back to opposite hand', () => {
+    const sets = [
+      {
+        id: 'u1',
+        exerciseId: 'ex-wrist',
+        hand: 'right' as const,
+        weight: 32.5,
+        reps: 8,
+        rir: 2,
+        tags: { strap: false, static: false, warmup: false },
+        loggedAt: 1000,
+      },
+    ];
+
+    expect(getLastLoggedWeightAndReps(sets, 'ex-wrist', 'right')).toEqual({
+      weight: 32.5,
+      reps: 8,
+    });
+    // Left has no sets yet -> falls back to right hand's last set
+    expect(getLastLoggedWeightAndReps(sets, 'ex-wrist', 'left')).toEqual({
+      weight: 32.5,
+      reps: 8,
+    });
+    expect(getLastLoggedWeightAndReps(sets, 'ex-bench', 'both')).toBeUndefined();
   });
 });

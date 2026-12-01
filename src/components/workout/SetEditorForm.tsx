@@ -1,6 +1,8 @@
 import { useEffect, useMemo, useState } from 'react';
 import { Minus, Plus } from 'lucide-react';
 import {
+  formatRir,
+  isRirExcludedFrom1RM,
   RIR_OPTIONS,
   type Exercise,
   type HandScope,
@@ -22,16 +24,24 @@ export interface SetDraft {
   tags: SetTags;
 }
 
+export interface SetSubmitOptions {
+  applyToBothHands?: boolean;
+}
+
 interface SetEditorFormProps {
   exercise: Exercise;
   hand: HandScope;
   roundingStep: number;
   bodyweightKg: number;
   initialValues?: SetDraft;
+  /** Prefills weight & reps on initial mount (e.g. from the previous logged set) when initialValues is absent */
+  defaultValues?: { weight: number; reps: number };
+  /** Shows the checkbox to duplicate this set to the opposite hand on unilateral exercises */
+  allowDuplicateToOtherHand?: boolean;
   /** Incrementing token with draft values applied when user taps "Подставить" on the plan bar */
   externalFill?: { token: number; draft: SetDraft } | null;
   submitLabel?: string;
-  onSubmit: (draft: SetDraft) => void;
+  onSubmit: (draft: SetDraft, options?: SetSubmitOptions) => void;
   onCancel?: () => void;
 }
 
@@ -48,18 +58,24 @@ export function SetEditorForm({
   roundingStep,
   bodyweightKg,
   initialValues,
+  defaultValues,
+  allowDuplicateToOtherHand = false,
   externalFill,
   submitLabel = 'Записать подход',
   onSubmit,
   onCancel,
 }: SetEditorFormProps) {
   const step = roundingStep > 0 ? roundingStep : 2.5;
-  const [weightStr, setWeightStr] = useState<string>(() =>
-    initialValues ? String(initialValues.weight) : '',
-  );
-  const [repsStr, setRepsStr] = useState<string>(() =>
-    initialValues ? String(initialValues.reps) : '',
-  );
+  const [weightStr, setWeightStr] = useState<string>(() => {
+    if (initialValues) return String(initialValues.weight);
+    if (defaultValues) return String(defaultValues.weight);
+    return '';
+  });
+  const [repsStr, setRepsStr] = useState<string>(() => {
+    if (initialValues) return String(initialValues.reps);
+    if (defaultValues) return String(defaultValues.reps);
+    return '';
+  });
   const [rir, setRir] = useState<number | null>(
     initialValues && !initialValues.tags.warmup ? initialValues.rir : null,
   );
@@ -68,7 +84,13 @@ export function SetEditorForm({
       ? { ...initialValues.tags }
       : { strap: false, static: false, warmup: false },
   );
+  const [applyToBothHands, setApplyToBothHands] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  const canDuplicateHand =
+    allowDuplicateToOtherHand &&
+    exercise.laterality === 'unilateral' &&
+    (hand === 'right' || hand === 'left');
 
   useEffect(() => {
     if (initialValues) {
@@ -139,17 +161,17 @@ export function SetEditorForm({
   );
 
   const highRepWarning =
-    effectiveRir !== null &&
+    !isRirExcludedFrom1RM(effectiveRir) &&
     !tags.static &&
     !tags.warmup &&
     !tags.strap &&
     isHighRepEstimate(repsNum, effectiveRir);
   const exceedsMaxREff =
-    effectiveRir !== null &&
+    !isRirExcludedFrom1RM(effectiveRir) &&
     !tags.static &&
     !tags.warmup &&
     !tags.strap &&
-    repsNum + effectiveRir > MAX_ELIGIBLE_REFF;
+    repsNum + (effectiveRir as number) > MAX_ELIGIBLE_REFF;
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -168,12 +190,17 @@ export function SetEditorForm({
       return;
     }
     setError(null);
-    onSubmit({
+    const payload: SetDraft = {
       weight: Number(weightKg.toFixed(2)),
       reps: repsNum,
       rir: effectiveRir,
       tags: { ...tags },
-    });
+    };
+    if (canDuplicateHand && applyToBothHands) {
+      onSubmit(payload, { applyToBothHands: true });
+    } else {
+      onSubmit(payload);
+    }
   };
 
   const hasNonWarmupExclusion = tags.strap || tags.static;
@@ -274,14 +301,14 @@ export function SetEditorForm({
             <span className="text-[11px] font-medium text-text-muted">
               RIR (в запасе)
             </span>
-            {rir === null && (
+            {isRirExcludedFrom1RM(rir) && (
               <span className="text-[11px] text-text-faint">без расчёта 1ПМ</span>
             )}
           </div>
-          <div className="grid grid-cols-4 gap-1.5 sm:grid-cols-8">
+          <div className="grid grid-cols-3 gap-1.5 sm:grid-cols-9">
             {RIR_OPTIONS.map((opt) => {
               const active = rir === opt;
-              const label = opt === null ? 'Нет' : String(opt);
+              const label = formatRir(opt);
               return (
                 <button
                   key={label}
@@ -328,6 +355,28 @@ export function SetEditorForm({
         })}
       </div>
 
+      {/* Dual-hand sync checkbox for unilateral exercises */}
+      {canDuplicateHand && (
+        <label className="flex min-h-[44px] cursor-pointer items-center justify-between gap-3 rounded-xl border border-border-muted bg-bg-elevated px-3 py-2 transition-colors hover:bg-surface-hover">
+          <div className="min-w-0">
+            <div className="text-xs font-medium text-text-primary">
+              {hand === 'right'
+                ? 'Также записать на левую руку'
+                : 'Также записать на правую руку'}
+            </div>
+            <div className="text-[11px] text-text-faint">
+              Одинаковый вес и повторения на обе руки
+            </div>
+          </div>
+          <input
+            type="checkbox"
+            checked={applyToBothHands}
+            onChange={(e) => setApplyToBothHands(e.target.checked)}
+            className="h-5 w-5 shrink-0 accent-sky-400"
+          />
+        </label>
+      )}
+
       {/* Quiet contextual warnings only when relevant */}
       {tags.warmup ? (
         <p className="text-[11px] text-text-muted">
@@ -372,7 +421,13 @@ export function SetEditorForm({
           type="submit"
           className="flex min-h-[46px] flex-1 items-center justify-between rounded-xl bg-btn-primary-bg px-4 text-sm font-semibold text-btn-primary-text transition-opacity hover:opacity-95 active:scale-[0.99]"
         >
-          <span>{submitLabel}</span>
+          <span>
+            {canDuplicateHand && applyToBothHands
+              ? submitLabel === 'Записать подход'
+                ? 'Записать на обе руки'
+                : `${submitLabel} (П + Л)`
+              : submitLabel}
+          </span>
           {previewE1RM !== null && (
             <span className="font-mono text-xs font-medium opacity-75">
               1ПМ ≈ {previewE1RM} кг

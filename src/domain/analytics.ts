@@ -1,10 +1,11 @@
-import type {
-  Exercise,
-  Goal,
-  HandScope,
-  WeekPhase,
-  WorkoutSession,
-  WorkoutSet,
+import {
+  formatRir,
+  type Exercise,
+  type Goal,
+  type HandScope,
+  type WeekPhase,
+  type WorkoutSession,
+  type WorkoutSet,
 } from '../types/domain';
 import {
   daysBetweenIsoDates,
@@ -49,6 +50,71 @@ export interface GoalProgressResult {
 }
 
 export type ChartPeriod = '1m' | '3m' | '6m' | 'all';
+
+/**
+ * Counts effective working sets for a single exercise (excluding warmups).
+ * - Bilateral sets (`both`): 1 set = 1 working set.
+ * - Unilateral sets (`right` / `left`): a right+left pair counts as 1 working set,
+ *   while single-hand work (e.g., when the other hand is resting/injured) still counts fully
+ *   via `Math.max(rightCount, leftCount)`.
+ */
+export function countExerciseWorkingSets(sets: WorkoutSet[]): number {
+  let bothCount = 0;
+  let rightCount = 0;
+  let leftCount = 0;
+
+  for (const s of sets) {
+    if (s.tags.warmup) continue;
+    if (s.hand === 'right') rightCount += 1;
+    else if (s.hand === 'left') leftCount += 1;
+    else bothCount += 1;
+  }
+
+  return bothCount + Math.max(rightCount, leftCount);
+}
+
+/**
+ * Counts total effective working sets across all exercises in a workout session.
+ */
+export function countSessionWorkingSets(sets: WorkoutSet[]): number {
+  const byExercise = new Map<string, WorkoutSet[]>();
+  for (const s of sets) {
+    if (s.tags.warmup) continue;
+    const list = byExercise.get(s.exerciseId);
+    if (list) list.push(s);
+    else byExercise.set(s.exerciseId, [s]);
+  }
+
+  let total = 0;
+  for (const exSets of byExercise.values()) {
+    total += countExerciseWorkingSets(exSets);
+  }
+  return total;
+}
+
+/**
+ * Finds the most recently logged set's weight & reps in a session for a given exercise & hand.
+ * Falls back to the other hand's last set in the same exercise if the selected hand has no sets yet.
+ */
+export function getLastLoggedWeightAndReps(
+  sets: WorkoutSet[],
+  exerciseId: string,
+  hand: HandScope,
+): { weight: number; reps: number } | undefined {
+  let fallbackAnyHand: WorkoutSet | undefined;
+  let matchingHand: WorkoutSet | undefined;
+
+  for (const s of sets) {
+    if (s.exerciseId !== exerciseId) continue;
+    fallbackAnyHand = s;
+    if (s.hand === hand) {
+      matchingHand = s;
+    }
+  }
+
+  const chosen = matchingHand ?? fallbackAnyHand;
+  return chosen ? { weight: chosen.weight, reps: chosen.reps } : undefined;
+}
 
 export function getPeriodCutoffIso(
   period: ChartPeriod,
@@ -142,7 +208,7 @@ export function getPreviousExerciseResult(
       return best;
     }, pool[0]);
 
-    const rirPart = top.rir !== null ? ` · RIR ${top.rir}` : '';
+    const rirPart = top.rir !== null ? ` · RIR ${formatRir(top.rir)}` : '';
     const weightLabel = exercise.includeBodyweight
       ? `${top.weight >= 0 ? '+' : ''}${top.weight}`
       : `${top.weight}`;
@@ -211,9 +277,10 @@ export function buildWeeklyVolumeSeries(
       existing.weekPhase = session.weekPhase;
     }
 
+    existing.workingSets += countSessionWorkingSets(session.sets);
+
     for (const set of session.sets) {
       if (set.tags.warmup) continue;
-      existing.workingSets += 1;
 
       if (set.tags.static) {
         existing.staticSeconds += Math.max(0, set.reps);

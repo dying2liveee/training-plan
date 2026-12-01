@@ -1,8 +1,9 @@
-import type {
-  Exercise,
-  HandScope,
-  WorkoutSession,
-  WorkoutSet,
+import {
+  RIR_FIVE_PLUS,
+  type Exercise,
+  type HandScope,
+  type WorkoutSession,
+  type WorkoutSet,
 } from '../types/domain';
 
 export interface E1RMHistoryPoint {
@@ -69,7 +70,9 @@ function getLocalTodayIso(): string {
 }
 
 export function isHighRepEstimate(reps: number, rir: number | null): boolean {
-  if (rir === null || !Number.isFinite(reps) || !Number.isFinite(rir)) return false;
+  if (rir === null || !Number.isFinite(reps) || !Number.isFinite(rir) || rir >= RIR_FIVE_PLUS) {
+    return false;
+  }
   return reps > HIGH_REP_WARNING_REPS || reps + rir > HIGH_REP_WARNING_REFF;
 }
 
@@ -136,10 +139,10 @@ export function calculateFormulaE1RM(
 
 /**
  * Strict eligibility rules for 1RM calculation:
- * 1. RIR must be explicitly provided (null/undefined -> excluded).
+ * 1. RIR must be explicitly provided and < 5 (null/undefined or 5+ -> excluded).
  * 2. Sets tagged with strap (Лямка), static (Статика), or warmup (Разминка) are excluded.
  * 3. Hand scope must match exercise laterality.
- * 4. Effective weight and reps must be positive, RIR >= 0.
+ * 4. Effective weight and reps must be positive, 0 <= RIR < 5.
  * 5. Effective reps (reps + rir) <= MAX_ELIGIBLE_REFF (20) so high-rep endurance sets do not distort 1RM.
  */
 export function isSetEligibleFor1RM(
@@ -150,7 +153,7 @@ export function isSetEligibleFor1RM(
   if (set.rir === null || set.rir === undefined || !Number.isFinite(set.rir)) {
     return false;
   }
-  if (set.rir < 0) {
+  if (set.rir < 0 || set.rir >= RIR_FIVE_PLUS) {
     return false;
   }
   if (set.tags.strap || set.tags.static || set.tags.warmup) {

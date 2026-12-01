@@ -9,16 +9,22 @@ import {
   Sparkles,
   Trash2,
 } from 'lucide-react';
-import type {
-  Exercise,
-  Hand,
-  HandScope,
-  WorkoutSession,
-  WorkoutSet,
+import {
+  formatRir,
+  type Exercise,
+  type Hand,
+  type HandScope,
+  type WorkoutSession,
+  type WorkoutSet,
 } from '../../types/domain';
 import { calculateSetE1RM } from '../../domain/e1rm';
 import { formatWeight, type ExercisePrescription } from '../../domain/periodization';
-import { formatRuDate, getPreviousExerciseResult } from '../../domain/analytics';
+import {
+  countExerciseWorkingSets,
+  formatRuDate,
+  getLastLoggedWeightAndReps,
+  getPreviousExerciseResult,
+} from '../../domain/analytics';
 import { BottomSheet } from '../common/BottomSheet';
 import { ConfirmSheet } from '../common/ConfirmSheet';
 import { SetEditorForm, type SetDraft } from './SetEditorForm';
@@ -33,7 +39,7 @@ interface ExerciseLogCardProps {
   globalRoundingStep: number;
   onMoveUp?: () => void;
   onMoveDown?: () => void;
-  onAddSet: (hand: HandScope, draft: SetDraft) => void;
+  onAddSet: (hand: HandScope, draft: SetDraft, applyToBothHands?: boolean) => void;
   onUpdateSet: (setId: string, draft: SetDraft) => void;
   onDeleteSet: (setId: string) => void;
   onRemoveExercise?: () => void;
@@ -87,6 +93,14 @@ export function ExerciseLogCard({
   const bothWorkingCount = useMemo(
     () => exerciseSets.filter((s) => s.hand === 'both' && !s.tags.warmup).length,
     [exerciseSets],
+  );
+  const effectiveWorkingCount = useMemo(
+    () => countExerciseWorkingSets(exerciseSets),
+    [exerciseSets],
+  );
+  const lastLoggedDefaults = useMemo(
+    () => getLastLoggedWeightAndReps(session.sets, exercise.id, activeHandScope),
+    [session.sets, exercise.id, activeHandScope],
   );
 
   const activeHandPrescription = useMemo(() => {
@@ -151,9 +165,13 @@ export function ExerciseLogCard({
 
             <div className="mt-0.5 text-xs text-text-muted">
               {isUnilateral ? (
-                <div className="font-mono">
-                  П: {rightWorkingCount}/{targetSets || '—'} · Л: {leftWorkingCount}/
-                  {targetSets || '—'}
+                <div className="flex flex-wrap items-center gap-x-1.5 font-mono">
+                  <span className="whitespace-nowrap">
+                    Раб. подходы: {effectiveWorkingCount}/{targetSets || '—'}
+                  </span>
+                  <span className="whitespace-nowrap text-text-faint">
+                    (П: {rightWorkingCount} · Л: {leftWorkingCount})
+                  </span>
                 </div>
               ) : (
                 <div className="font-mono">
@@ -274,7 +292,7 @@ export function ExerciseLogCard({
                         ? activeHandPrescription.targetRepsMin
                         : `${activeHandPrescription.targetRepsMin}–${activeHandPrescription.targetRepsMax}`}
                       {activeHandPrescription.targetRir !== null
-                        ? ` · RIR ${activeHandPrescription.targetRir}`
+                        ? ` · RIR ${formatRir(activeHandPrescription.targetRir)}`
                         : ''}
                     </span>
                   </div>
@@ -357,7 +375,7 @@ export function ExerciseLogCard({
                         </span>
                         {!isWarmup && set.rir !== null && (
                           <span className="rounded bg-surface-hover px-1.5 py-0.5 font-mono text-[11px] text-sky-400">
-                            RIR {set.rir}
+                            RIR {formatRir(set.rir)}
                           </span>
                         )}
                         {isWarmup && (
@@ -408,8 +426,12 @@ export function ExerciseLogCard({
             hand={activeHandScope}
             roundingStep={roundingStep}
             bodyweightKg={session.bodyweightKg}
+            defaultValues={lastLoggedDefaults}
+            allowDuplicateToOtherHand={isUnilateral}
             externalFill={externalFill}
-            onSubmit={(draft) => onAddSet(activeHandScope, draft)}
+            onSubmit={(draft, opts) =>
+              onAddSet(activeHandScope, draft, opts?.applyToBothHands)
+            }
           />
         </div>
       )}

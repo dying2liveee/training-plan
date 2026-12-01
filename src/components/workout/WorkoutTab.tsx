@@ -12,7 +12,11 @@ import {
 } from 'lucide-react';
 import { createId, db } from '../../db/database';
 import { clearDemoRecordsOnly, resetToDemoData } from '../../db/seed';
-import { formatRuDate, getTodayIsoDate } from '../../domain/analytics';
+import {
+  countSessionWorkingSets,
+  formatRuDate,
+  getTodayIsoDate,
+} from '../../domain/analytics';
 import type { AppDataState } from '../../hooks/useAppData';
 import { useDebouncedCallback } from '../../hooks/useDebouncedCallback';
 import type {
@@ -138,25 +142,33 @@ export function WorkoutTab({ data, onNotify }: WorkoutTabProps) {
     exerciseId: string,
     hand: HandScope,
     draft: SetDraft,
+    applyToBothHands = false,
   ) => {
     if (!activeWorkout) return;
     const ex = exercisesById.get(exerciseId);
-    const newSet: WorkoutSet = {
+    const now = Date.now();
+    const handsToLog: HandScope[] =
+      applyToBothHands && (hand === 'right' || hand === 'left')
+        ? [hand, hand === 'right' ? 'left' : 'right']
+        : [hand];
+
+    const newSets: WorkoutSet[] = handsToLog.map((targetHand, idx) => ({
       id: createId('set'),
       exerciseId,
       exerciseNameSnapshot: ex?.name,
-      hand,
+      hand: targetHand,
       weight: draft.weight,
       reps: draft.reps,
       rir: draft.rir,
-      tags: draft.tags,
+      tags: { ...draft.tags },
       bodyweightKg: ex?.includeBodyweight ? activeWorkout.bodyweightKg : undefined,
-      loggedAt: Date.now(),
-    };
+      loggedAt: now + idx,
+    }));
+
     await safePutWorkout({
       ...activeWorkout,
       notes: sessionNotesDraft,
-      sets: [...activeWorkout.sets, newSet],
+      sets: [...activeWorkout.sets, ...newSets],
     });
   };
 
@@ -257,7 +269,7 @@ export function WorkoutTab({ data, onNotify }: WorkoutTabProps) {
 
   // --- ACTIVE WORKOUT VIEW ---
   if (activeWorkout) {
-    const workingSetsCount = activeWorkout.sets.filter((s) => !s.tags.warmup).length;
+    const workingSetsCount = countSessionWorkingSets(activeWorkout.sets);
     const availableToAdd = exercises.filter(
       (ex) => !activeWorkout.exerciseIds.includes(ex.id),
     );
@@ -358,7 +370,9 @@ export function WorkoutTab({ data, onNotify }: WorkoutTabProps) {
                   globalRoundingStep={settings?.globalRoundingStep ?? 2.5}
                   onMoveUp={() => handleMoveExerciseInActive(idx, idx - 1)}
                   onMoveDown={() => handleMoveExerciseInActive(idx, idx + 1)}
-                  onAddSet={(hand, draft) => handleAddSet(ex.id, hand, draft)}
+                  onAddSet={(hand, draft, applyToBothHands) =>
+                    handleAddSet(ex.id, hand, draft, applyToBothHands)
+                  }
                   onUpdateSet={handleUpdateSet}
                   onDeleteSet={handleDeleteSet}
                   onRemoveExercise={() => handleRemoveExerciseFromActive(ex.id)}
@@ -579,7 +593,7 @@ export function WorkoutTab({ data, onNotify }: WorkoutTabProps) {
             </div>
             <div className="space-y-2">
               {recentWorkouts.map((w) => {
-                const workSets = w.sets.filter((s) => !s.tags.warmup).length;
+                const workSets = countSessionWorkingSets(w.sets);
                 return (
                   <button
                     key={w.id}

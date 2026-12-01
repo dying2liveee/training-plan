@@ -23,6 +23,7 @@ import { createId, db } from '../../db/database';
 import {
   buildWeeklyVolumeSeries,
   compute30DayDelta,
+  countSessionWorkingSets,
   evaluateGoalProgress,
   formatRuDate,
   getPeriodCutoffIso,
@@ -734,7 +735,7 @@ export function ProgressTab({ data, onNotify }: ProgressTabProps) {
             <div className="space-y-3">
               <div className="grid grid-cols-1 gap-2 md:grid-cols-2 lg:gap-2.5">
                 {paginatedWorkouts.map((w) => {
-                  const workingCount = w.sets.filter((s) => !s.tags.warmup).length;
+                  const workingCount = countSessionWorkingSets(w.sets);
                   return (
                     <button
                       key={w.id}

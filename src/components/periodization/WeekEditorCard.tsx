@@ -7,7 +7,7 @@ import {
   ChevronUp,
   Trash2,
 } from 'lucide-react';
-import { RIR_OPTIONS, type PeriodizationWeek } from '../../types/domain';
+import { formatRir, RIR_OPTIONS, type PeriodizationWeek } from '../../types/domain';
 import { ConfirmSheet } from '../common/ConfirmSheet';
 import { NumericInput } from '../common/NumericInput';
 
@@ -100,7 +100,9 @@ export function WeekEditorCard({
                   · {week.targetSets}×{repsLabel} повт.
                 </span>
                 {week.targetRir !== null && (
-                  <span className="whitespace-nowrap">· RIR {week.targetRir}</span>
+                  <span className="whitespace-nowrap">
+                    · RIR {formatRir(week.targetRir)}
+                  </span>
                 )}
               </div>
             </div>
@@ -296,10 +298,15 @@ export function WeekEditorCard({
 
             {/* Target RIR */}
             <div>
-              <div className="mb-1.5 text-xs font-medium text-text-muted">
-                Целевой RIR
+              <div className="mb-1.5 flex items-center justify-between text-xs font-medium text-text-muted">
+                <span>Целевой RIR</span>
+                {week.targetRir !== null && week.targetRir >= 5 && (
+                  <span className="text-[11px] font-normal text-text-faint">
+                    лёгкий подход (без 1ПМ)
+                  </span>
+                )}
               </div>
-              <div className="grid grid-cols-4 gap-1.5 sm:grid-cols-8">
+              <div className="grid grid-cols-3 gap-1.5 sm:grid-cols-9">
                 {RIR_OPTIONS.map((opt) => {
                   const active = week.targetRir === opt;
                   return (
@@ -313,7 +320,7 @@ export function WeekEditorCard({
                           : 'border-border-subtle bg-bg-elevated text-text-muted hover:bg-surface-hover'
                       }`}
                     >
-                      {opt === null ? 'Нет' : opt}
+                      {formatRir(opt)}
                     </button>
                   );
                 })}
