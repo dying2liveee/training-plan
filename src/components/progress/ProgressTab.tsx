@@ -15,12 +15,14 @@ import {
   CheckCircle2,
   ChevronRight,
   Dumbbell,
+  History,
   Plus,
   Search,
   Target,
 } from 'lucide-react';
 import { createId, db, patchWorkoutSafely } from '../../db/database';
 import {
+  buildDeletedExercisesFromHistory,
   buildWeeklyVolumeSeries,
   compute30DayDelta,
   countSessionWorkingSets,
@@ -46,6 +48,8 @@ import {
   type WorkoutSession,
 } from '../../types/domain';
 import { BottomSheet } from '../common/BottomSheet';
+import { ExerciseHistorySheet } from '../workout/ExerciseHistorySheet';
+import { ExerciseHistoryView } from '../workout/ExerciseHistoryView';
 import { WorkoutDetailSheet } from '../workout/WorkoutDetailSheet';
 import { GoalEditorSheet } from './GoalEditorSheet';
 
@@ -119,12 +123,15 @@ export function ProgressTab({ data, onNotify }: ProgressTabProps) {
     Record<string, string | null>
   >({});
   const [chartPeriod, setChartPeriod] = useState<ChartPeriod>('3m');
+  const [historyMode, setHistoryMode] = useState<'workouts' | 'exercises'>('workouts');
+  const [historyExerciseId, setHistoryExerciseId] = useState<string>('');
   const [historySearch, setHistorySearch] = useState('');
   const [visibleCount, setVisibleCount] = useState(HISTORY_PAGE_SIZE);
 
   const [goalSheetOpen, setGoalSheetOpen] = useState(false);
   const [editingGoal, setEditingGoal] = useState<Goal | null>(null);
   const [inspectingWorkoutId, setInspectingWorkoutId] = useState<string | null>(null);
+  const [exerciseHistorySheetOpen, setExerciseHistorySheetOpen] = useState(false);
 
   const [retroOpen, setRetroOpen] = useState(false);
   const [retroDate, setRetroDate] = useState(getTodayIsoDate());
@@ -135,6 +142,36 @@ export function ProgressTab({ data, onNotify }: ProgressTabProps) {
     () => exercises.find((e) => e.id === selectedExerciseId) ?? exercises[0] ?? null,
     [exercises, selectedExerciseId],
   );
+
+  const deletedHistoryExercises = useMemo(
+    () => buildDeletedExercisesFromHistory(completedWorkouts, exercisesById),
+    [completedWorkouts, exercisesById],
+  );
+
+  const sessionCountByExerciseId = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const w of completedWorkouts) {
+      const seenInSession = new Set<string>();
+      for (const s of w.sets) {
+        seenInSession.add(s.exerciseId);
+      }
+      for (const exId of seenInSession) {
+        counts.set(exId, (counts.get(exId) ?? 0) + 1);
+      }
+    }
+    return counts;
+  }, [completedWorkouts]);
+
+  const selectedHistoryExercise = useMemo(() => {
+    const targetId = historyExerciseId || activeExercise?.id || '';
+    if (targetId) {
+      const catalogMatch = exercises.find((e) => e.id === targetId);
+      if (catalogMatch) return catalogMatch;
+      const deletedMatch = deletedHistoryExercises.find((e) => e.id === targetId);
+      if (deletedMatch) return deletedMatch;
+    }
+    return exercises[0] ?? deletedHistoryExercises[0] ?? null;
+  }, [historyExerciseId, activeExercise?.id, exercises, deletedHistoryExercises]);
 
   const resolveSelectedTagId = (ex: Exercise | null): string | null => {
     if (!ex) return null;
@@ -690,6 +727,23 @@ export function ProgressTab({ data, onNotify }: ProgressTabProps) {
                   </ResponsiveContainer>
                 </div>
               )}
+
+              <button
+                type="button"
+                onClick={() => setExerciseHistorySheetOpen(true)}
+                className="mt-3 flex min-h-[44px] w-full items-center justify-between gap-2 rounded-xl border border-border-muted bg-bg-elevated px-3 text-xs font-medium text-text-secondary transition-colors hover:bg-surface-hover hover:text-text-primary active:scale-[0.99]"
+              >
+                <span className="flex items-center gap-2">
+                  <History className="h-4 w-4 text-sky-400" />
+                  <span>История подходов</span>
+                </span>
+                <span className="flex items-center gap-1 font-mono text-[11px] text-text-muted">
+                  <span>
+                    {sessionCountByExerciseId.get(activeExercise.id) ?? 0} трен.
+                  </span>
+                  <ChevronRight className="h-4 w-4 text-text-faint" />
+                </span>
+              </button>
             </section>
           )}
 
@@ -863,85 +917,168 @@ export function ProgressTab({ data, onNotify }: ProgressTabProps) {
         </div>
       )}
 
-      {/* SUB-TAB 3: HISTORY (Workouts only, clean!) */}
+      {/* SUB-TAB 3: HISTORY (By Workouts or By Exercise) */}
       {subTab === 'history' && (
         <div className="space-y-3">
-          <div className="flex items-center gap-2">
-            <div className="relative flex-1">
-              <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-text-faint" />
-              <input
-                type="text"
-                value={historySearch}
-                onChange={(e) => {
-                  setHistorySearch(e.target.value);
-                  setVisibleCount(HISTORY_PAGE_SIZE);
-                }}
-                placeholder="Поиск по дате, дню, упражнениям..."
-                className="h-11 w-full rounded-xl border border-border-subtle bg-surface pl-9 pr-3 text-sm text-text-primary placeholder:text-text-faint"
-              />
-            </div>
-
+          <div className="grid grid-cols-2 gap-1 rounded-xl border border-border-muted bg-surface p-1 md:max-w-sm">
             <button
               type="button"
-              onClick={() => {
-                const today = getTodayIsoDate();
-                setRetroDate(today);
-                setRetroDayId(programDays[0]?.id ?? '');
-                setRetroAttachToCycle(isDateInActiveWeek(today, activeCycle));
-                setRetroOpen(true);
-              }}
-              aria-label="Добавить прошлую тренировку"
-              title="Записать задним числом"
-              className="flex h-11 shrink-0 items-center gap-1.5 rounded-xl border border-border-subtle bg-surface px-3 text-xs font-medium text-sky-400 hover:bg-surface-hover active:scale-95"
+              onClick={() => setHistoryMode('workouts')}
+              className={`flex min-h-[40px] items-center justify-center gap-1.5 rounded-lg px-2 text-xs font-semibold transition-colors ${
+                historyMode === 'workouts'
+                  ? 'bg-surface-hover text-text-primary shadow-sm'
+                  : 'text-text-muted hover:text-text-secondary'
+              }`}
             >
-              <CalendarPlus className="h-4 w-4" />
-              Записать
+              <Dumbbell className="h-3.5 w-3.5" />
+              По тренировкам
+            </button>
+            <button
+              type="button"
+              onClick={() => setHistoryMode('exercises')}
+              className={`flex min-h-[40px] items-center justify-center gap-1.5 rounded-lg px-2 text-xs font-semibold transition-colors ${
+                historyMode === 'exercises'
+                  ? 'bg-surface-hover text-text-primary shadow-sm'
+                  : 'text-text-muted hover:text-text-secondary'
+              }`}
+            >
+              <History className="h-3.5 w-3.5" />
+              По упражнениям
             </button>
           </div>
 
-          {paginatedWorkouts.length === 0 ? (
-            <div className="rounded-2xl border border-dashed border-border-subtle p-6 text-center text-xs text-text-faint">
-              Записей пока нет
-            </div>
-          ) : (
-            <div className="space-y-3">
-              <div className="grid grid-cols-1 gap-2 md:grid-cols-2 lg:gap-2.5">
-                {paginatedWorkouts.map((w) => {
-                  const workingCount = countSessionWorkingSets(w.sets);
-                  return (
-                    <button
-                      key={w.id}
-                      type="button"
-                      onClick={() => setInspectingWorkoutId(w.id)}
-                      className="flex min-h-[58px] w-full items-center justify-between gap-3 rounded-2xl border border-border-muted bg-surface px-3.5 py-2.5 text-left hover:bg-surface-hover active:scale-[0.99]"
-                    >
-                      <div className="flex min-w-0 items-start gap-2.5">
-                        <Dumbbell className="mt-0.5 h-4 w-4 shrink-0 text-sky-400" />
-                        <div className="min-w-0">
-                          <div className="truncate text-sm font-medium text-text-primary">
-                            {w.programDayName}
-                          </div>
-                          <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-xs text-text-muted">
-                            <span>{formatRuDate(w.date, true)}</span>
-                            <span>· {workingCount} раб. подх.</span>
-                            {w.weekName && <span>· {w.weekName}</span>}
-                          </div>
-                        </div>
-                      </div>
-                      <ChevronRight className="h-4 w-4 shrink-0 text-text-faint" />
-                    </button>
-                  );
-                })}
-              </div>
+          {historyMode === 'workouts' ? (
+            <>
+              <div className="flex items-center gap-2">
+                <div className="relative flex-1">
+                  <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-text-faint" />
+                  <input
+                    type="text"
+                    value={historySearch}
+                    onChange={(e) => {
+                      setHistorySearch(e.target.value);
+                      setVisibleCount(HISTORY_PAGE_SIZE);
+                    }}
+                    placeholder="Поиск по дате, дню, упражнениям..."
+                    className="h-11 w-full rounded-xl border border-border-subtle bg-surface pl-9 pr-3 text-sm text-text-primary placeholder:text-text-faint"
+                  />
+                </div>
 
-              {filteredWorkouts.length > visibleCount && (
                 <button
                   type="button"
-                  onClick={() => setVisibleCount((n) => n + HISTORY_PAGE_SIZE)}
-                  className="min-h-[46px] w-full rounded-xl border border-border-subtle bg-surface text-xs font-medium text-sky-400 hover:bg-surface-hover"
+                  onClick={() => {
+                    const today = getTodayIsoDate();
+                    setRetroDate(today);
+                    setRetroDayId(programDays[0]?.id ?? '');
+                    setRetroAttachToCycle(isDateInActiveWeek(today, activeCycle));
+                    setRetroOpen(true);
+                  }}
+                  aria-label="Добавить прошлую тренировку"
+                  title="Записать задним числом"
+                  className="flex h-11 shrink-0 items-center gap-1.5 rounded-xl border border-border-subtle bg-surface px-3 text-xs font-medium text-sky-400 hover:bg-surface-hover active:scale-95"
                 >
-                  Показать ещё ({filteredWorkouts.length - visibleCount})
+                  <CalendarPlus className="h-4 w-4" />
+                  Записать
                 </button>
+              </div>
+
+              {paginatedWorkouts.length === 0 ? (
+                <div className="rounded-2xl border border-dashed border-border-subtle p-6 text-center text-xs text-text-faint">
+                  Записей пока нет
+                </div>
+              ) : (
+                <div className="space-y-3">
+                  <div className="grid grid-cols-1 gap-2 md:grid-cols-2 lg:gap-2.5">
+                    {paginatedWorkouts.map((w) => {
+                      const workingCount = countSessionWorkingSets(w.sets);
+                      return (
+                        <button
+                          key={w.id}
+                          type="button"
+                          onClick={() => setInspectingWorkoutId(w.id)}
+                          className="flex min-h-[58px] w-full items-center justify-between gap-3 rounded-2xl border border-border-muted bg-surface px-3.5 py-2.5 text-left hover:bg-surface-hover active:scale-[0.99]"
+                        >
+                          <div className="flex min-w-0 items-start gap-2.5">
+                            <Dumbbell className="mt-0.5 h-4 w-4 shrink-0 text-sky-400" />
+                            <div className="min-w-0">
+                              <div className="truncate text-sm font-medium text-text-primary">
+                                {w.programDayName}
+                              </div>
+                              <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-xs text-text-muted">
+                                <span>{formatRuDate(w.date, true)}</span>
+                                <span>· {workingCount} раб. подх.</span>
+                                {w.weekName && <span>· {w.weekName}</span>}
+                              </div>
+                            </div>
+                          </div>
+                          <ChevronRight className="h-4 w-4 shrink-0 text-text-faint" />
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  {filteredWorkouts.length > visibleCount && (
+                    <button
+                      type="button"
+                      onClick={() => setVisibleCount((n) => n + HISTORY_PAGE_SIZE)}
+                      className="min-h-[46px] w-full rounded-xl border border-border-subtle bg-surface text-xs font-medium text-sky-400 hover:bg-surface-hover"
+                    >
+                      Показать ещё ({filteredWorkouts.length - visibleCount})
+                    </button>
+                  )}
+                </div>
+              )}
+            </>
+          ) : (
+            <div className="space-y-3">
+              {selectedHistoryExercise ? (
+                <>
+                  <select
+                    value={selectedHistoryExercise.id}
+                    onChange={(e) => {
+                      const nextId = e.target.value;
+                      setHistoryExerciseId(nextId);
+                      if (exercisesById.has(nextId)) {
+                        setSelectedExerciseId(nextId);
+                      }
+                    }}
+                    aria-label="Выбор упражнения для истории подходов"
+                    className="h-11 w-full rounded-xl border border-border-subtle bg-surface px-3 text-sm font-medium text-text-primary md:max-w-md"
+                  >
+                    {exercises.map((ex) => {
+                      const count = sessionCountByExerciseId.get(ex.id) ?? 0;
+                      return (
+                        <option key={ex.id} value={ex.id}>
+                          {ex.name} ({count} трен.)
+                        </option>
+                      );
+                    })}
+                    {deletedHistoryExercises.length > 0 && (
+                      <optgroup label="Удалённые из каталога">
+                        {deletedHistoryExercises.map((ex) => {
+                          const count = sessionCountByExerciseId.get(ex.id) ?? 0;
+                          return (
+                            <option key={ex.id} value={ex.id}>
+                              {ex.name} ({count} трен.)
+                            </option>
+                          );
+                        })}
+                      </optgroup>
+                    )}
+                  </select>
+
+                  <ExerciseHistoryView
+                    key={selectedHistoryExercise.id}
+                    exercise={selectedHistoryExercise}
+                    sessions={completedWorkouts}
+                    fallbackBodyweightKg={settings?.bodyweightKg ?? 85}
+                    onOpenSession={(id) => setInspectingWorkoutId(id)}
+                  />
+                </>
+              ) : (
+                <div className="rounded-2xl border border-dashed border-border-subtle p-6 text-center text-xs text-text-faint">
+                  Упражнений пока нет
+                </div>
               )}
             </div>
           )}
@@ -1030,6 +1167,17 @@ export function ProgressTab({ data, onNotify }: ProgressTabProps) {
           </button>
         </form>
       </BottomSheet>
+
+      <ExerciseHistorySheet
+        open={exerciseHistorySheetOpen}
+        exercise={activeExercise}
+        sessions={completedWorkouts}
+        fallbackBodyweightKg={settings?.bodyweightKg ?? 85}
+        initialTag={activeTagId ?? 'all'}
+        initialPeriod={chartPeriod}
+        onClose={() => setExerciseHistorySheetOpen(false)}
+        onOpenSession={(id) => setInspectingWorkoutId(id)}
+      />
 
       <WorkoutDetailSheet
         session={inspectingWorkout}

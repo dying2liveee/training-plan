@@ -5,6 +5,7 @@ import {
   ArrowUp,
   ChevronDown,
   ChevronUp,
+  History,
   Pencil,
   Sparkles,
   Trash2,
@@ -32,6 +33,7 @@ import {
 } from '../../domain/analytics';
 import { BottomSheet } from '../common/BottomSheet';
 import { ConfirmSheet } from '../common/ConfirmSheet';
+import { ExerciseHistorySheet } from './ExerciseHistorySheet';
 import { SetEditorForm, type SetDraft } from './SetEditorForm';
 
 interface ExerciseLogCardProps {
@@ -72,6 +74,7 @@ export function ExerciseLogCard({
   const [collapsed, setCollapsed] = useState(false);
   const [editingSet, setEditingSet] = useState<WorkoutSet | null>(null);
   const [confirmRemove, setConfirmRemove] = useState(false);
+  const [historyOpen, setHistoryOpen] = useState(false);
   const [externalFill, setExternalFill] = useState<{
     token: number;
     draft: SetDraft;
@@ -218,8 +221,17 @@ export function ExerciseLogCard({
           </div>
         </button>
 
-        {/* Order & Remove Controls */}
+        {/* History, Order & Remove Controls */}
         <div className="flex shrink-0 items-center">
+          <button
+            type="button"
+            onClick={() => setHistoryOpen(true)}
+            aria-label="История подходов упражнения"
+            title="История подходов"
+            className="flex h-11 w-10 items-center justify-center rounded-xl text-text-muted hover:bg-surface-hover hover:text-sky-400 active:scale-95"
+          >
+            <History className="h-4 w-4" />
+          </button>
           {onMoveUp && (
             <button
               type="button"
@@ -311,12 +323,19 @@ export function ExerciseLogCard({
                 </div>
               </div>
               {previousResult && (
-                <div className="border-t border-border-muted pt-1.5 text-[11px] text-text-muted">
-                  Прошлая ({formatRuDate(previousResult.date)}):{' '}
-                  <span className="font-mono font-medium text-text-secondary">
-                    {previousResult.topSetSummary}
+                <button
+                  type="button"
+                  onClick={() => setHistoryOpen(true)}
+                  className="flex w-full items-center justify-between gap-2 border-t border-border-muted pt-1.5 text-left text-[11px] text-text-muted hover:text-text-primary"
+                >
+                  <span className="min-w-0 truncate">
+                    Прошлая ({formatRuDate(previousResult.date)}):{' '}
+                    <span className="font-mono font-medium text-text-secondary">
+                      {previousResult.topSetSummary}
+                    </span>
                   </span>
-                </div>
+                  <span className="shrink-0 font-medium text-sky-400">История</span>
+                </button>
               )}
             </div>
           ) : (
@@ -395,12 +414,19 @@ export function ExerciseLogCard({
                 )}
 
                 {previousResult && (
-                  <div className="border-t border-border-muted pt-1.5 text-[11px] text-text-muted">
-                    Прошлая ({formatRuDate(previousResult.date)}):{' '}
-                    <span className="font-mono font-medium text-text-secondary">
-                      {previousResult.topSetSummary}
+                  <button
+                    type="button"
+                    onClick={() => setHistoryOpen(true)}
+                    className="flex w-full items-center justify-between gap-2 border-t border-border-muted pt-1.5 text-left text-[11px] text-text-muted hover:text-text-primary"
+                  >
+                    <span className="min-w-0 truncate">
+                      Прошлая ({formatRuDate(previousResult.date)}):{' '}
+                      <span className="font-mono font-medium text-text-secondary">
+                        {previousResult.topSetSummary}
+                      </span>
                     </span>
-                  </div>
+                    <span className="shrink-0 font-medium text-sky-400">История</span>
+                  </button>
                 )}
               </div>
             )
@@ -563,6 +589,17 @@ export function ExerciseLogCard({
           setConfirmRemove(false);
           onRemoveExercise?.();
         }}
+      />
+
+      <ExerciseHistorySheet
+        open={historyOpen}
+        exercise={exercise}
+        sessions={allSessions}
+        fallbackBodyweightKg={session.bodyweightKg}
+        initialHand={isUnilateral ? selectedHand : 'all'}
+        initialTag={resolvedActiveTagId ?? 'all'}
+        excludeSessionId={session.id}
+        onClose={() => setHistoryOpen(false)}
       />
     </section>
   );

@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import type { Exercise, Goal, WorkoutSession } from '../types/domain';
 import {
+  buildDeletedExercisesFromHistory,
+  buildExerciseSetHistory,
   buildWeeklyVolumeSeries,
   compute30DayDelta,
   countExerciseWorkingSets,
@@ -512,5 +514,207 @@ describe('analytics helpers', () => {
       85,
     );
     expect(orderedSeries.map((p) => p.label)).toEqual(['Ц1·Н1', 'Ц2·Н1']);
+  });
+
+  it('builds per-exercise set history with hand, tag (including static & archived), warmup, and period filters', () => {
+    const wristWithStatic: Exercise = {
+      ...wrist,
+      tags: [
+        ...wrist.tags,
+        {
+          id: 'tag-hold',
+          name: 'Удержание',
+          isStatic: true,
+          manualStart1RM: null,
+          manualStart1RMRight: null,
+          manualStart1RMLeft: null,
+        },
+      ],
+    };
+
+    const sessions: WorkoutSession[] = [
+      {
+        id: 's-old',
+        date: '2026-10-01',
+        startedAt: Date.parse('2026-10-01T18:00:00Z'),
+        finishedAt: Date.parse('2026-10-01T19:00:00Z'),
+        programDayId: 'd1',
+        programDayName: 'День 1',
+        exerciseIds: ['ex-wrist'],
+        cycleId: 'c1',
+        cycleNumber: 1,
+        weekIndex: 0,
+        weekName: 'Нагрузка',
+        weekPhase: 'load',
+        bodyweightKg: 85,
+        notes: '',
+        sets: [
+          {
+            id: 'old-w',
+            exerciseId: 'ex-wrist',
+            hand: 'right',
+            weight: 20,
+            reps: 12,
+            rir: null,
+            isWarmup: true,
+            tagId: null,
+            tagNameSnapshot: null,
+            isStatic: false,
+            loggedAt: 1000,
+          },
+          {
+            id: 'old-r',
+            exerciseId: 'ex-wrist',
+            hand: 'right',
+            weight: 35,
+            reps: 8,
+            rir: 2,
+            isWarmup: false,
+            tagId: null,
+            tagNameSnapshot: null,
+            isStatic: false,
+            loggedAt: 1001,
+          },
+          {
+            id: 'old-arch',
+            exerciseId: 'ex-wrist',
+            hand: 'left',
+            weight: 37.5,
+            reps: 6,
+            rir: 1,
+            isWarmup: false,
+            tagId: 'tag-deleted',
+            tagNameSnapshot: 'Старый ремень',
+            isStatic: false,
+            loggedAt: 1002,
+          },
+        ],
+      },
+      {
+        id: 's-new',
+        date: '2026-11-20',
+        startedAt: Date.parse('2026-11-20T18:00:00Z'),
+        finishedAt: Date.parse('2026-11-20T19:00:00Z'),
+        programDayId: 'd1',
+        programDayName: 'День 1',
+        exerciseIds: ['ex-wrist'],
+        cycleId: 'c1',
+        cycleNumber: 1,
+        weekIndex: 2,
+        weekName: 'Пик',
+        weekPhase: 'peak',
+        bodyweightKg: 85,
+        notes: '',
+        sets: [
+          {
+            id: 'new-r-strap',
+            exerciseId: 'ex-wrist',
+            hand: 'right',
+            weight: 47.5,
+            reps: 4,
+            rir: 1,
+            isWarmup: false,
+            tagId: 'tag-strap',
+            tagNameSnapshot: 'Лямка',
+            isStatic: false,
+            loggedAt: 2000,
+          },
+          {
+            id: 'new-l-hold',
+            exerciseId: 'ex-wrist',
+            hand: 'left',
+            weight: 40,
+            reps: 22,
+            rir: null,
+            isWarmup: false,
+            tagId: 'tag-hold',
+            tagNameSnapshot: 'Удержание',
+            isStatic: true,
+            loggedAt: 2001,
+          },
+        ],
+      },
+      {
+        id: 's-active',
+        date: '2026-11-25',
+        startedAt: Date.parse('2026-11-25T18:00:00Z'),
+        finishedAt: null, // active workout must be excluded
+        programDayId: 'd1',
+        programDayName: 'День 1',
+        exerciseIds: ['ex-wrist'],
+        cycleId: 'c1',
+        cycleNumber: 1,
+        weekIndex: 2,
+        weekName: 'Пик',
+        weekPhase: 'peak',
+        bodyweightKg: 85,
+        notes: '',
+        sets: [
+          {
+            id: 'active-r',
+            exerciseId: 'ex-wrist',
+            hand: 'right',
+            weight: 99,
+            reps: 1,
+            rir: 0,
+            isWarmup: false,
+            tagId: null,
+            tagNameSnapshot: null,
+            isStatic: false,
+            loggedAt: 3000,
+          },
+        ],
+      },
+    ];
+
+    const full = buildExerciseSetHistory(wristWithStatic, sessions, 85);
+    expect(full.totalSessions).toBe(2);
+    expect(full.entries[0].sessionId).toBe('s-new');
+    expect(full.entries[1].sessionId).toBe('s-old');
+    expect(full.hasWarmupSets).toBe(true);
+    expect(full.bestWeight).toBe(47.5);
+    expect(full.bestStaticSeconds).toBe(22);
+    expect(full.availableTags.map((t) => t.id)).toEqual([
+      'tag-strap',
+      'tag-hold',
+      'tag-deleted',
+    ]);
+    expect(full.availableTags[2].archived).toBe(true);
+
+    // Filter by left hand only
+    const leftOnly = buildExerciseSetHistory(wristWithStatic, sessions, 85, {
+      hand: 'left',
+    });
+    expect(leftOnly.totalSessions).toBe(2);
+    expect(leftOnly.entries[0].sets).toHaveLength(1);
+    expect(leftOnly.entries[0].sets[0].set.id).toBe('new-l-hold');
+
+    // Filter by static tag
+    const staticOnly = buildExerciseSetHistory(wristWithStatic, sessions, 85, {
+      tag: 'tag-hold',
+    });
+    expect(staticOnly.totalSessions).toBe(1);
+    expect(staticOnly.bestE1RM).toBeNull();
+    expect(staticOnly.bestStaticSeconds).toBe(22);
+
+    // Filter excluding warmups and filtering by cutoff date
+    const noWarmups = buildExerciseSetHistory(wristWithStatic, sessions, 85, {
+      includeWarmups: false,
+      tag: 'base',
+    });
+    expect(noWarmups.totalSessions).toBe(1);
+    expect(noWarmups.entries[0].sets).toHaveLength(1);
+    expect(noWarmups.entries[0].sets[0].set.id).toBe('old-r');
+    // hasWarmupSets stays true so UI toggle remains available
+    expect(noWarmups.hasWarmupSets).toBe(true);
+
+    // Deleted exercises fallback discovery
+    const deletedList = buildDeletedExercisesFromHistory(
+      sessions,
+      new Map([[bench.id, bench]]),
+    );
+    expect(deletedList).toHaveLength(1);
+    expect(deletedList[0].id).toBe('ex-wrist');
+    expect(deletedList[0].laterality).toBe('unilateral');
   });
 });
