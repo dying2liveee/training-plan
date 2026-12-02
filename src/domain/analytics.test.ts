@@ -22,6 +22,7 @@ const bench: Exercise = {
   manualStart1RM: 90,
   manualStart1RMRight: null,
   manualStart1RMLeft: null,
+  tags: [],
   createdAt: 1,
 };
 
@@ -29,12 +30,13 @@ const pullup: Exercise = {
   id: 'ex-pullup',
   name: 'Подтягивания',
   laterality: 'bilateral',
-  category: 'Тяга',
+  category: 'База',
   includeBodyweight: true,
   customRoundingStep: 1.25,
   manualStart1RM: 115,
   manualStart1RMRight: null,
   manualStart1RMLeft: null,
+  tags: [],
   createdAt: 1,
 };
 
@@ -48,6 +50,16 @@ const wrist: Exercise = {
   manualStart1RM: null,
   manualStart1RMRight: 40,
   manualStart1RMLeft: 35,
+  tags: [
+    {
+      id: 'tag-strap',
+      name: 'Лямка',
+      isStatic: false,
+      manualStart1RM: null,
+      manualStart1RMRight: 50,
+      manualStart1RMLeft: 46,
+    },
+  ],
   createdAt: 1,
 };
 
@@ -89,7 +101,7 @@ describe('analytics helpers', () => {
     expect(stale.deltaKg).toBeNull();
   });
 
-  it('finds previous workout result independently per hand', () => {
+  it('finds previous workout result independently per hand and per custom tag', () => {
     const sessions: WorkoutSession[] = [
       {
         id: 's1',
@@ -114,8 +126,24 @@ describe('analytics helpers', () => {
             weight: 35,
             reps: 8,
             rir: 2,
-            tags: { strap: false, static: false, warmup: false },
+            isWarmup: false,
+            tagId: null,
+            tagNameSnapshot: null,
+            isStatic: false,
             loggedAt: 1100,
+          },
+          {
+            id: 'set-r-strap',
+            exerciseId: 'ex-wrist',
+            hand: 'right',
+            weight: 42.5,
+            reps: 6,
+            rir: 1,
+            isWarmup: false,
+            tagId: 'tag-strap',
+            tagNameSnapshot: 'Лямка',
+            isStatic: false,
+            loggedAt: 1150,
           },
           {
             id: 'set-l',
@@ -124,15 +152,20 @@ describe('analytics helpers', () => {
             weight: 30,
             reps: 8,
             rir: 2,
-            tags: { strap: false, static: false, warmup: false },
+            isWarmup: false,
+            tagId: null,
+            tagNameSnapshot: null,
+            isStatic: false,
             loggedAt: 1200,
           },
         ],
       },
     ];
 
-    expect(getPreviousExerciseResult(wrist, 'right', sessions)?.topSetSummary).toContain('35 кг');
-    expect(getPreviousExerciseResult(wrist, 'left', sessions)?.topSetSummary).toContain('30 кг');
+    expect(getPreviousExerciseResult(wrist, 'right', sessions, undefined, null)?.topSetSummary).toContain('35 кг');
+    expect(getPreviousExerciseResult(wrist, 'right', sessions, undefined, 'tag-strap')?.topSetSummary).toContain('42.5 кг');
+    expect(getPreviousExerciseResult(wrist, 'left', sessions, undefined, null)?.topSetSummary).toContain('30 кг');
+    expect(getPreviousExerciseResult(wrist, 'left', sessions, undefined, 'tag-strap')).toBeNull();
   });
 
   it('separates cycles by cycleId and tracks staticSeconds separately from dynamic tonnage', () => {
@@ -159,7 +192,10 @@ describe('analytics helpers', () => {
           weight: 80,
           reps: 5,
           rir: 1,
-          tags: { strap: false, static: false, warmup: false },
+          isWarmup: false,
+          tagId: null,
+          tagNameSnapshot: null,
+          isStatic: false,
           loggedAt: 1002,
         },
         {
@@ -169,7 +205,10 @@ describe('analytics helpers', () => {
           weight: 60,
           reps: 25, // 25 seconds hold
           rir: null,
-          tags: { strap: false, static: true, warmup: false },
+          isWarmup: false,
+          tagId: 'tag-hold',
+          tagNameSnapshot: 'Удержание',
+          isStatic: true,
           loggedAt: 1003,
         },
       ],
@@ -211,7 +250,10 @@ describe('analytics helpers', () => {
           weight: 20,
           reps: 1,
           rir: 0, // Total 1RM = 100 kg, added 1RM = +20 kg
-          tags: { strap: false, static: false, warmup: false },
+          isWarmup: false,
+          tagId: null,
+          tagNameSnapshot: null,
+          isStatic: false,
           bodyweightKg: 80,
           loggedAt: 1000,
         },
@@ -228,6 +270,7 @@ describe('analytics helpers', () => {
       id: 'g-pull',
       title: 'Подтягивания +40',
       exerciseId: 'ex-pullup',
+      tagId: null,
       hand: 'both',
       startValue: 0,
       targetValue: 40,
@@ -244,6 +287,7 @@ describe('analytics helpers', () => {
       id: 'g-asym',
       title: 'Снизить асимметрию кисти до 5%',
       exerciseId: 'ex-wrist',
+      tagId: null,
       hand: 'both',
       startValue: 20,
       targetValue: 5,
@@ -256,6 +300,23 @@ describe('analytics helpers', () => {
     expect(asymRes.currentValue).toBe(12.5);
     expect(asymRes.progressPercent).toBe(50);
     expect(asymRes.remaining).toBe(7.5);
+
+    // Per-tag goal tracks the custom tag's own 1RM (wrist tag-strap Right manualStart1RM = 50 kg)
+    const tagGoal: Goal = {
+      id: 'g-wrist-strap',
+      title: 'Кисть (Лямка) — 60 кг',
+      exerciseId: 'ex-wrist',
+      tagId: 'tag-strap',
+      hand: 'right',
+      startValue: 40,
+      targetValue: 60,
+      metricMode: 'e1rm',
+      unit: 'кг',
+      createdAt: 3,
+    };
+    const tagRes = evaluateGoalProgress(tagGoal, snaps, 85);
+    expect(tagRes.currentValue).toBe(50);
+    expect(tagRes.progressPercent).toBe(50);
   });
 
   it('recalculates timestamp cleanly when editing an ISO date', () => {
@@ -266,27 +327,34 @@ describe('analytics helpers', () => {
     expect(new Date(movedTs).getHours()).toBe(19);
   });
 
-  it('counts unilateral R+L pairs as 1 working set while counting single-hand work fully and excluding warmups', () => {
-    const makeUniSet = (hand: 'right' | 'left', warmup = false) => ({
+  it('counts unilateral R+L pairs across tags as combined working sets and excludes warmups (even tagged warmups)', () => {
+    const makeUniSet = (
+      hand: 'right' | 'left',
+      isWarmup = false,
+      tagId: string | null = null,
+    ) => ({
       id: `s-${Math.random()}`,
       exerciseId: 'ex-wrist',
       hand,
       weight: 30,
       reps: 8,
-      rir: warmup ? null : 2,
-      tags: { strap: false, static: false, warmup },
+      rir: isWarmup ? null : 2,
+      isWarmup,
+      tagId,
+      tagNameSnapshot: tagId ? 'Лямка' : null,
+      isStatic: false,
       loggedAt: 1000,
     });
 
-    // R, L, R, L -> 2 working sets (not 4)
+    // 1 pair with tag-strap + 1 pair untagged + tagged warmups -> 2 working sets total
     expect(
       countExerciseWorkingSets([
-        makeUniSet('right'),
-        makeUniSet('left'),
-        makeUniSet('right'),
-        makeUniSet('left'),
-        makeUniSet('right', true),
-        makeUniSet('left', true),
+        makeUniSet('right', false, 'tag-strap'),
+        makeUniSet('left', false, 'tag-strap'),
+        makeUniSet('right', false, null),
+        makeUniSet('left', false, null),
+        makeUniSet('right', true, 'tag-strap'),
+        makeUniSet('left', true, null),
       ]),
     ).toBe(2);
 
@@ -309,7 +377,10 @@ describe('analytics helpers', () => {
           weight: 80,
           reps: 5,
           rir: 2,
-          tags: { strap: false, static: false, warmup: false },
+          isWarmup: false,
+          tagId: null,
+          tagNameSnapshot: null,
+          isStatic: false,
           loggedAt: 1000,
         },
         {
@@ -319,7 +390,10 @@ describe('analytics helpers', () => {
           weight: 80,
           reps: 5,
           rir: 2,
-          tags: { strap: false, static: false, warmup: false },
+          isWarmup: false,
+          tagId: null,
+          tagNameSnapshot: null,
+          isStatic: false,
           loggedAt: 1001,
         },
         makeUniSet('right'),
@@ -330,7 +404,7 @@ describe('analytics helpers', () => {
     ).toBe(4);
   });
 
-  it('prefills last logged weight and reps for matching hand or falls back to opposite hand', () => {
+  it('prefills last logged weight and reps matching tag & hand with graceful fallback', () => {
     const sets = [
       {
         id: 'u1',
@@ -339,20 +413,104 @@ describe('analytics helpers', () => {
         weight: 32.5,
         reps: 8,
         rir: 2,
-        tags: { strap: false, static: false, warmup: false },
+        isWarmup: false,
+        tagId: null,
+        tagNameSnapshot: null,
+        isStatic: false,
         loggedAt: 1000,
+      },
+      {
+        id: 'u2',
+        exerciseId: 'ex-wrist',
+        hand: 'right' as const,
+        weight: 42.5,
+        reps: 6,
+        rir: 1,
+        isWarmup: false,
+        tagId: 'tag-strap',
+        tagNameSnapshot: 'Лямка',
+        isStatic: false,
+        loggedAt: 1001,
       },
     ];
 
-    expect(getLastLoggedWeightAndReps(sets, 'ex-wrist', 'right')).toEqual({
+    expect(getLastLoggedWeightAndReps(sets, 'ex-wrist', 'right', null)).toEqual({
       weight: 32.5,
       reps: 8,
     });
-    // Left has no sets yet -> falls back to right hand's last set
-    expect(getLastLoggedWeightAndReps(sets, 'ex-wrist', 'left')).toEqual({
-      weight: 32.5,
-      reps: 8,
+    expect(getLastLoggedWeightAndReps(sets, 'ex-wrist', 'right', 'tag-strap')).toEqual({
+      weight: 42.5,
+      reps: 6,
     });
-    expect(getLastLoggedWeightAndReps(sets, 'ex-bench', 'both')).toBeUndefined();
+    // Left with tag-strap falls back to right hand's tag-strap set
+    expect(getLastLoggedWeightAndReps(sets, 'ex-wrist', 'left', 'tag-strap')).toEqual({
+      weight: 42.5,
+      reps: 6,
+    });
+    expect(getLastLoggedWeightAndReps(sets, 'ex-bench', 'both', null)).toBeUndefined();
+  });
+
+  it('orders weekly volume buckets chronologically and separates ISO week-year boundary dates', () => {
+    const makeSession = (
+      id: string,
+      date: string,
+      cycleNumber: number | null,
+      weekIndex: number | null,
+    ): WorkoutSession => ({
+      id,
+      date,
+      startedAt: Date.parse(`${date}T18:00:00Z`),
+      finishedAt: Date.parse(`${date}T19:00:00Z`),
+      programDayId: 'd1',
+      programDayName: 'День 1',
+      exerciseIds: ['ex-bench'],
+      cycleId: cycleNumber !== null ? 'c1' : null,
+      cycleNumber,
+      weekIndex,
+      weekName: null,
+      weekPhase: null,
+      bodyweightKg: 85,
+      notes: '',
+      sets: [
+        {
+          id: `${id}-s1`,
+          exerciseId: 'ex-bench',
+          hand: 'both',
+          weight: 80,
+          reps: 5,
+          rir: 1,
+          isWarmup: false,
+          tagId: null,
+          tagNameSnapshot: null,
+          isStatic: false,
+          loggedAt: Date.parse(`${date}T18:10:00Z`),
+        },
+      ],
+    });
+
+    // ISO week-year boundary: 2025-01-01 (ISO 2025-W01) vs 2025-12-29 (ISO 2026-W01) must NOT merge!
+    const boundarySeries = buildWeeklyVolumeSeries(
+      [
+        makeSession('jan', '2025-01-01', null, null),
+        makeSession('dec', '2025-12-29', null, null),
+      ],
+      new Map([[bench.id, bench]]),
+      85,
+    );
+    expect(boundarySeries).toHaveLength(2);
+    expect(boundarySeries[0].latestDate).toBe('2025-01-01');
+    expect(boundarySeries[1].latestDate).toBe('2025-12-29');
+
+    // Even if a historical session was stamped with C2W1, C2W1 stays sorted after C1W1 by latestDate
+    const orderedSeries = buildWeeklyVolumeSeries(
+      [
+        makeSession('old-retro', '2026-10-01', 2, 0),
+        makeSession('c1-w1', '2026-11-01', 1, 0),
+        makeSession('c2-w1', '2026-11-28', 2, 0),
+      ],
+      new Map([[bench.id, bench]]),
+      85,
+    );
+    expect(orderedSeries.map((p) => p.label)).toEqual(['Ц1·Н1', 'Ц2·Н1']);
   });
 });

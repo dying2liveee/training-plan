@@ -10,11 +10,13 @@ import {
 } from 'lucide-react';
 import {
   formatRir,
+  getExerciseTags,
   type Exercise,
   type HandScope,
   type WorkoutSession,
   type WorkoutSet,
 } from '../../types/domain';
+import { buildBodyweightUpdatePatch } from '../../db/database';
 import { calculateSetE1RM } from '../../domain/e1rm';
 import { formatWeight } from '../../domain/periodization';
 import {
@@ -36,7 +38,10 @@ interface WorkoutDetailSheetProps {
   allExercises: Exercise[];
   globalRoundingStep: number;
   onClose: () => void;
-  onUpdateSession: (updated: WorkoutSession) => void;
+  onPatchSession: (
+    sessionId: string,
+    updater: (current: WorkoutSession) => Partial<WorkoutSession> | null,
+  ) => Promise<boolean> | boolean | void;
   onDeleteSession: (sessionId: string) => void;
   onNotify?: (
     text: string,
@@ -51,7 +56,7 @@ export function WorkoutDetailSheet({
   allExercises,
   globalRoundingStep,
   onClose,
-  onUpdateSession,
+  onPatchSession,
   onDeleteSession,
   onNotify,
 }: WorkoutDetailSheetProps) {
@@ -74,18 +79,32 @@ export function WorkoutDetailSheet({
   }, [session?.id]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const debouncedMetaSave = useDebouncedCallback(
-    (nextSession: WorkoutSession) => {
-      onUpdateSession(nextSession);
+    (
+      sessionId: string,
+      patch: Partial<Pick<WorkoutSession, 'programDayName' | 'notes'>>,
+    ) => {
+      void onPatchSession(sessionId, () => patch);
     },
     300,
   );
 
   const groupedExerciseIds = useMemo(() => {
     if (!session) return [];
-    const seen = new Set<string>(session.exerciseIds);
+    const setExIds = new Set(session.sets.map((s) => s.exerciseId));
+    const seen = new Set<string>();
+    for (const id of session.exerciseIds) {
+      if (exercisesById.has(id) || setExIds.has(id)) {
+        seen.add(id);
+      }
+    }
     for (const s of session.sets) seen.add(s.exerciseId);
     return Array.from(seen);
-  }, [session]);
+  }, [session, exercisesById]);
+
+  const addableExercises = useMemo(
+    () => allExercises.filter((ex) => !groupedExerciseIds.includes(ex.id)),
+    [allExercises, groupedExerciseIds],
+  );
 
   if (!session) return null;
 
@@ -94,52 +113,92 @@ export function WorkoutDetailSheet({
 
   const handleDateChange = (nextDate: string) => {
     if (!nextDate) return;
-    const prevDurMs =
-      session.finishedAt && session.finishedAt > session.startedAt
-        ? session.finishedAt - session.startedAt
-        : 60 * 60 * 1000;
-    const nextStarted = isoDateToLocalTimestamp(nextDate, session.startedAt, 18);
-    onUpdateSession({
-      ...session,
-      date: nextDate,
-      startedAt: nextStarted,
-      finishedAt: session.finishedAt !== null ? nextStarted + prevDurMs : null,
+    void onPatchSession(session.id, (current) => {
+      const prevDurMs =
+        current.finishedAt && current.finishedAt > current.startedAt
+          ? current.finishedAt - current.startedAt
+          : 60 * 60 * 1000;
+      const nextStarted = isoDateToLocalTimestamp(nextDate, current.startedAt, 18);
+      return {
+        date: nextDate,
+        startedAt: nextStarted,
+        finishedAt: current.finishedAt !== null ? nextStarted + prevDurMs : null,
+      };
     });
   };
 
   const handleMoveExercise = (fromIdx: number, toIdx: number) => {
     if (toIdx < 0 || toIdx >= groupedExerciseIds.length) return;
-    const nextOrder = [...groupedExerciseIds];
-    const [moved] = nextOrder.splice(fromIdx, 1);
-    nextOrder.splice(toIdx, 0, moved);
-    onUpdateSession({ ...session, exerciseIds: nextOrder });
+    void onPatchSession(session.id, (current) => {
+      const setExIds = new Set(current.sets.map((s) => s.exerciseId));
+      const seen = new Set<string>();
+      for (const id of current.exerciseIds) {
+        if (exercisesById.has(id) || setExIds.has(id)) {
+          seen.add(id);
+        }
+      }
+      for (const s of current.sets) seen.add(s.exerciseId);
+      const nextOrder = Array.from(seen);
+      if (
+        fromIdx < 0 ||
+        toIdx < 0 ||
+        fromIdx >= nextOrder.length ||
+        toIdx >= nextOrder.length
+      ) {
+        return null;
+      }
+      const [moved] = nextOrder.splice(fromIdx, 1);
+      nextOrder.splice(toIdx, 0, moved);
+      return { exerciseIds: nextOrder };
+    });
   };
 
   const handleUpdateSet = (setId: string, draft: SetDraft) => {
-    const nextSets = session.sets.map((s) =>
-      s.id === setId
-        ? {
-            ...s,
-            weight: draft.weight,
-            reps: draft.reps,
-            rir: draft.rir,
-            tags: draft.tags,
-          }
-        : s,
-    );
-    onUpdateSession({ ...session, sets: nextSets });
+    void onPatchSession(session.id, (current) => ({
+      sets: current.sets.map((s) =>
+        s.id === setId
+          ? {
+              ...s,
+              weight: draft.weight,
+              reps: draft.reps,
+              rir: draft.rir,
+              isWarmup: draft.isWarmup,
+              tagId: draft.tagId,
+              tagNameSnapshot: draft.tagNameSnapshot,
+              isStatic: draft.isStatic,
+            }
+          : s,
+      ),
+    }));
     setEditingSet(null);
   };
 
-  const handleDeleteSet = (setId: string) => {
-    const deleted = session.sets.find((s) => s.id === setId);
-    const prevSets = session.sets;
-    const nextSets = session.sets.filter((s) => s.id !== setId);
-    onUpdateSession({ ...session, sets: nextSets });
-    if (deleted && onNotify) {
+  const handleDeleteSet = async (setId: string) => {
+    const sessionId = session.id;
+    const removed: { set: WorkoutSet | null; index: number } = {
+      set: null,
+      index: -1,
+    };
+    const ok = await onPatchSession(sessionId, (current) => {
+      const idx = current.sets.findIndex((s) => s.id === setId);
+      if (idx === -1) return null;
+      removed.index = idx;
+      removed.set = current.sets[idx];
+      return { sets: current.sets.filter((s) => s.id !== setId) };
+    });
+    const setToRestore = removed.set;
+    if (ok !== false && setToRestore && onNotify) {
+      const restoreIdx = removed.index;
       onNotify('Подход удалён', 'info', {
         label: 'Отменить',
-        onClick: () => onUpdateSession({ ...session, sets: prevSets }),
+        onClick: () => {
+          void onPatchSession(sessionId, (current) => {
+            if (current.sets.some((s) => s.id === setToRestore.id)) return null;
+            const nextSets = [...current.sets];
+            nextSets.splice(Math.min(restoreIdx, nextSets.length), 0, setToRestore);
+            return { sets: nextSets };
+          });
+        },
       });
     }
   };
@@ -156,26 +215,33 @@ export function WorkoutDetailSheet({
         ? [hand, hand === 'right' ? 'left' : 'right']
         : [hand];
 
-    const newSets: WorkoutSet[] = handsToLog.map((targetHand, idx) => ({
-      id: `set-${now.toString(36)}-${idx}-${Math.random().toString(36).slice(2, 6)}`,
-      exerciseId: exercise.id,
-      exerciseNameSnapshot: exercise.name,
-      hand: targetHand,
-      weight: draft.weight,
-      reps: draft.reps,
-      rir: draft.rir,
-      tags: { ...draft.tags },
-      bodyweightKg: exercise.includeBodyweight ? session.bodyweightKg : undefined,
-      loggedAt: now + idx,
-    }));
+    void onPatchSession(session.id, (current) => {
+      const newSets: WorkoutSet[] = handsToLog.map((targetHand, idx) => ({
+        id: `set-${now.toString(36)}-${idx}-${Math.random().toString(36).slice(2, 6)}`,
+        exerciseId: exercise.id,
+        exerciseNameSnapshot: exercise.name,
+        hand: targetHand,
+        weight: draft.weight,
+        reps: draft.reps,
+        rir: draft.rir,
+        isWarmup: draft.isWarmup,
+        tagId: draft.tagId,
+        tagNameSnapshot: draft.tagNameSnapshot,
+        isStatic: draft.isStatic,
+        bodyweightKg: exercise.includeBodyweight ? current.bodyweightKg : undefined,
+        loggedAt: now + idx,
+      }));
 
-    const nextIds = groupedExerciseIds.includes(exercise.id)
-      ? groupedExerciseIds
-      : [...groupedExerciseIds, exercise.id];
-    onUpdateSession({
-      ...session,
-      exerciseIds: nextIds,
-      sets: [...session.sets, ...newSets],
+      const seen = new Set<string>(current.exerciseIds);
+      for (const s of current.sets) seen.add(s.exerciseId);
+      const currentIds = Array.from(seen);
+      const nextIds = currentIds.includes(exercise.id)
+        ? currentIds
+        : [...currentIds, exercise.id];
+      return {
+        exerciseIds: nextIds,
+        sets: [...current.sets, ...newSets],
+      };
     });
     setAddingFor(null);
   };
@@ -224,8 +290,7 @@ export function WorkoutDetailSheet({
                   onChange={(e) => {
                     const val = e.target.value;
                     setTitleDraft(val);
-                    debouncedMetaSave.run({
-                      ...session,
+                    debouncedMetaSave.run(session.id, {
                       programDayName: val.trim() || 'Тренировка',
                       notes: notesDraft,
                     });
@@ -254,7 +319,9 @@ export function WorkoutDetailSheet({
                       min={25}
                       max={250}
                       onCommit={(bw) =>
-                        onUpdateSession({ ...session, bodyweightKg: bw })
+                        void onPatchSession(session.id, (current) =>
+                          buildBodyweightUpdatePatch(current, bw, exercisesById),
+                        )
                       }
                       ariaLabel="Вес тела на тренировке"
                       className="h-11 w-full rounded-xl border border-border-subtle bg-bg-input px-2 text-center font-mono text-sm text-text-primary"
@@ -268,9 +335,8 @@ export function WorkoutDetailSheet({
                   onChange={(e) => {
                     const val = e.target.value;
                     setNotesDraft(val);
-                    debouncedMetaSave.run({
-                      ...session,
-                      programDayName: titleDraft || session.programDayName,
+                    debouncedMetaSave.run(session.id, {
+                      programDayName: titleDraft.trim() || session.programDayName,
                       notes: val,
                     });
                   }}
@@ -293,11 +359,12 @@ export function WorkoutDetailSheet({
                 'Удалённое упражнение';
               const exWorkCount = countExerciseWorkingSets(sets);
               const exRightWork = sets.filter(
-                (s) => s.hand === 'right' && !s.tags.warmup,
+                (s) => s.hand === 'right' && !s.isWarmup,
               ).length;
               const exLeftWork = sets.filter(
-                (s) => s.hand === 'left' && !s.tags.warmup,
+                (s) => s.hand === 'left' && !s.isWarmup,
               ).length;
+              const exTags = getExerciseTags(ex);
               const isUniEx =
                 ex?.laterality === 'unilateral' || exRightWork > 0 || exLeftWork > 0;
               const workIdxByHand: Record<HandScope, number> = {
@@ -398,11 +465,16 @@ export function WorkoutDetailSheet({
                   ) : (
                     <div className="space-y-1.5">
                       {sets.map((s) => {
-                        const isWarmup = s.tags.warmup;
+                        const isWarmup = s.isWarmup;
                         if (!isWarmup) workIdxByHand[s.hand] += 1;
                         const displaySeq = workIdxByHand[s.hand];
                         const e1rm = ex
                           ? calculateSetE1RM(s, ex, session.bodyweightKg)
+                          : null;
+                        const tagLabel = s.tagId
+                          ? (exTags.find((t) => t.id === s.tagId)?.name ??
+                            s.tagNameSnapshot ??
+                            null)
                           : null;
                         return (
                           <div
@@ -429,26 +501,31 @@ export function WorkoutDetailSheet({
                                   {formatWeight(s.weight, ex?.includeBodyweight)} кг
                                 </span>
                                 <span className="font-mono text-text-secondary">
-                                  {s.tags.static ? `${s.reps}с` : `× ${s.reps}`}
+                                  {s.isStatic ? `${s.reps}с` : `× ${s.reps}`}
                                 </span>
                                 {!isWarmup && s.rir !== null && (
                                   <span className="font-mono text-sky-400">
                                     RIR {formatRir(s.rir)}
                                   </span>
                                 )}
-                                {s.tags.strap && (
-                                  <span className="text-amber-400">Лямка</span>
-                                )}
-                                {s.tags.static && (
-                                  <span className="text-violet-400">Статика</span>
-                                )}
                                 {isWarmup && (
                                   <span className="text-text-faint">Разминка</span>
+                                )}
+                                {tagLabel && (
+                                  <span
+                                    className={`rounded px-1.5 py-0.5 text-[11px] font-medium ${
+                                      s.isStatic
+                                        ? 'bg-violet-500/15 text-violet-400'
+                                        : 'bg-amber-500/15 text-amber-400'
+                                    }`}
+                                  >
+                                    {tagLabel}
+                                  </span>
                                 )}
                               </div>
                               {e1rm !== null && (
                                 <div className="mt-0.5 pl-6 font-mono text-[11px] text-emerald-400">
-                                  1ПМ: {e1rm} кг
+                                  1ПМ{tagLabel ? ` (${tagLabel})` : ''}: {e1rm} кг
                                 </div>
                               )}
                             </div>
@@ -483,7 +560,7 @@ export function WorkoutDetailSheet({
             })}
           </div>
 
-          {allExercises.length > groupedExerciseIds.length && (
+          {addableExercises.length > 0 && (
             <select
               defaultValue=""
               aria-label="Добавить упражнение в запись"
@@ -500,13 +577,11 @@ export function WorkoutDetailSheet({
               className="h-11 w-full rounded-xl border border-dashed border-border-subtle bg-bg-input px-3 text-sm text-text-primary"
             >
               <option value="">+ Добавить упражнение в эту запись...</option>
-              {allExercises
-                .filter((ex) => !groupedExerciseIds.includes(ex.id))
-                .map((ex) => (
-                  <option key={ex.id} value={ex.id}>
-                    {ex.name}
-                  </option>
-                ))}
+              {addableExercises.map((ex) => (
+                <option key={ex.id} value={ex.id}>
+                  {ex.name}
+                </option>
+              ))}
             </select>
           )}
 
@@ -530,6 +605,7 @@ export function WorkoutDetailSheet({
         confirmLabel="Удалить"
         onCancel={() => setConfirmDelete(false)}
         onConfirm={() => {
+          debouncedMetaSave.cancel();
           setConfirmDelete(false);
           onDeleteSession(session.id);
           onClose();
@@ -544,6 +620,7 @@ export function WorkoutDetailSheet({
       >
         {editingSet && editingExercise && (
           <SetEditorForm
+            key={editingSet.id}
             exercise={editingExercise}
             hand={editingSet.hand}
             roundingStep={editingExercise.customRoundingStep ?? globalRoundingStep}
@@ -552,7 +629,10 @@ export function WorkoutDetailSheet({
               weight: editingSet.weight,
               reps: editingSet.reps,
               rir: editingSet.rir,
-              tags: editingSet.tags,
+              isWarmup: editingSet.isWarmup,
+              tagId: editingSet.tagId,
+              tagNameSnapshot: editingSet.tagNameSnapshot ?? null,
+              isStatic: editingSet.isStatic,
             }}
             submitLabel="Сохранить"
             onCancel={() => setEditingSet(null)}

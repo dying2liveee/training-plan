@@ -1,4 +1,5 @@
 import {
+  getNonStaticExerciseTags,
   RIR_FIVE_PLUS,
   type Exercise,
   type HandScope,
@@ -31,9 +32,7 @@ export interface Resolved1RM {
   history: E1RMHistoryPoint[];
 }
 
-export interface Exercise1RMSnapshot {
-  exerciseId: string;
-  laterality: Exercise['laterality'];
+export interface Variant1RMSnapshot {
   both: Resolved1RM | null;
   right: Resolved1RM | null;
   left: Resolved1RM | null;
@@ -42,6 +41,22 @@ export interface Exercise1RMSnapshot {
    * positive = right is stronger, negative = left is stronger, 0 = equal.
    */
   asymmetryPercent: number | null;
+}
+
+export interface Exercise1RMSnapshot extends Variant1RMSnapshot {
+  exerciseId: string;
+  laterality: Exercise['laterality'];
+  /** Independent 1RM snapshots keyed by non-static custom ExerciseTag.id */
+  byTagId: Record<string, Variant1RMSnapshot>;
+}
+
+export function getVariant1RMSnapshot(
+  snapshot: Exercise1RMSnapshot | null | undefined,
+  tagId?: string | null,
+): Variant1RMSnapshot | null {
+  if (!snapshot) return null;
+  if (!tagId) return snapshot;
+  return snapshot.byTagId[tagId] ?? null;
 }
 
 export interface Resolve1RMOptions {
@@ -140,7 +155,8 @@ export function calculateFormulaE1RM(
 /**
  * Strict eligibility rules for 1RM calculation:
  * 1. RIR must be explicitly provided and < 5 (null/undefined or 5+ -> excluded).
- * 2. Sets tagged with strap (Лямка), static (Статика), or warmup (Разминка) are excluded.
+ * 2. Warmup sets (isWarmup) and static hold sets (isStatic) are excluded.
+ *    Non-static custom exercise tags ARE eligible and tracked in their own independent 1RM stream.
  * 3. Hand scope must match exercise laterality.
  * 4. Effective weight and reps must be positive, 0 <= RIR < 5.
  * 5. Effective reps (reps + rir) <= MAX_ELIGIBLE_REFF (20) so high-rep endurance sets do not distort 1RM.
@@ -150,13 +166,13 @@ export function isSetEligibleFor1RM(
   exercise: Pick<Exercise, 'laterality' | 'includeBodyweight'>,
   fallbackBodyweightKg?: number | null,
 ): boolean {
+  if (set.isWarmup || set.isStatic) {
+    return false;
+  }
   if (set.rir === null || set.rir === undefined || !Number.isFinite(set.rir)) {
     return false;
   }
   if (set.rir < 0 || set.rir >= RIR_FIVE_PLUS) {
-    return false;
-  }
-  if (set.tags.strap || set.tags.static || set.tags.warmup) {
     return false;
   }
   if (!Number.isFinite(set.reps) || set.reps <= 0) {
@@ -206,20 +222,29 @@ export function daysBetweenIsoDates(earlierIso: string, laterIso: string): numbe
 }
 
 /**
- * Builds chronological e1RM history by date for a specific exercise and hand scope.
+ * Builds chronological e1RM history by date for a specific exercise, hand scope, and tag variant
+ * (`tagId = null` matches untagged base sets; non-null `tagId` matches only sets with that tag).
  */
 export function buildExercise1RMHistory(
   exercise: Pick<Exercise, 'id' | 'laterality' | 'includeBodyweight'>,
   sessions: WorkoutSession[],
   hand: HandScope,
   fallbackBodyweightKg?: number | null,
+  tagId: string | null = null,
 ): E1RMHistoryPoint[] {
   const byDate = new Map<string, E1RMHistoryPoint>();
+  const targetTagId = tagId ?? null;
 
   for (const session of sessions) {
     const sessionBw = session.bodyweightKg ?? fallbackBodyweightKg ?? null;
     for (const set of session.sets) {
-      if (set.exerciseId !== exercise.id || set.hand !== hand) continue;
+      if (
+        set.exerciseId !== exercise.id ||
+        set.hand !== hand ||
+        (set.tagId ?? null) !== targetTagId
+      ) {
+        continue;
+      }
       const e1rm = calculateSetE1RM(set, exercise, sessionBw);
       if (e1rm === null) continue;
 
@@ -347,26 +372,28 @@ export function calculateAsymmetryPercent(
   return round2((diff / maxVal) * 100);
 }
 
-/**
- * Produces complete 1RM snapshot for any exercise (bilateral or unilateral).
- */
-export function getExercise1RMSnapshot(
+function buildVariant1RMSnapshot(
   exercise: Exercise,
   sessions: WorkoutSession[],
+  tagId: string | null,
+  manualStart: {
+    both: number | null;
+    right: number | null;
+    left: number | null;
+  },
   fallbackBodyweightKg?: number | null,
   options?: Resolve1RMOptions | number,
-): Exercise1RMSnapshot {
+): Variant1RMSnapshot {
   if (exercise.laterality === 'bilateral') {
     const history = buildExercise1RMHistory(
       exercise,
       sessions,
       'both',
       fallbackBodyweightKg,
+      tagId,
     );
-    const both = resolveCurrent1RM(history, exercise.manualStart1RM, options);
+    const both = resolveCurrent1RM(history, manualStart.both, options);
     return {
-      exerciseId: exercise.id,
-      laterality: 'bilateral',
       both,
       right: null,
       left: null,
@@ -379,31 +406,70 @@ export function getExercise1RMSnapshot(
     sessions,
     'right',
     fallbackBodyweightKg,
+    tagId,
   );
   const leftHistory = buildExercise1RMHistory(
     exercise,
     sessions,
     'left',
     fallbackBodyweightKg,
+    tagId,
   );
 
-  const right = resolveCurrent1RM(
-    rightHistory,
-    exercise.manualStart1RMRight,
-    options,
-  );
-  const left = resolveCurrent1RM(
-    leftHistory,
-    exercise.manualStart1RMLeft,
-    options,
-  );
+  const right = resolveCurrent1RM(rightHistory, manualStart.right, options);
+  const left = resolveCurrent1RM(leftHistory, manualStart.left, options);
 
   return {
-    exerciseId: exercise.id,
-    laterality: 'unilateral',
     both: null,
     right,
     left,
     asymmetryPercent: calculateAsymmetryPercent(right.current, left.current),
+  };
+}
+
+/**
+ * Produces complete 1RM snapshot for any exercise (bilateral or unilateral),
+ * including independent 1RM snapshots for each non-static custom tag in `byTagId`.
+ */
+export function getExercise1RMSnapshot(
+  exercise: Exercise,
+  sessions: WorkoutSession[],
+  fallbackBodyweightKg?: number | null,
+  options?: Resolve1RMOptions | number,
+): Exercise1RMSnapshot {
+  const base = buildVariant1RMSnapshot(
+    exercise,
+    sessions,
+    null,
+    {
+      both: exercise.manualStart1RM,
+      right: exercise.manualStart1RMRight,
+      left: exercise.manualStart1RMLeft,
+    },
+    fallbackBodyweightKg,
+    options,
+  );
+
+  const byTagId: Record<string, Variant1RMSnapshot> = {};
+  for (const tag of getNonStaticExerciseTags(exercise)) {
+    byTagId[tag.id] = buildVariant1RMSnapshot(
+      exercise,
+      sessions,
+      tag.id,
+      {
+        both: tag.manualStart1RM,
+        right: tag.manualStart1RMRight,
+        left: tag.manualStart1RMLeft,
+      },
+      fallbackBodyweightKg,
+      options,
+    );
+  }
+
+  return {
+    exerciseId: exercise.id,
+    laterality: exercise.laterality,
+    ...base,
+    byTagId,
   };
 }

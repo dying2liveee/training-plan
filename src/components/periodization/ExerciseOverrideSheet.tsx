@@ -1,10 +1,11 @@
 import { useEffect, useState } from 'react';
-import type {
-  AppSettings,
-  Exercise,
-  ExercisePeriodizationOverride,
-  PeriodizationCycle,
-  PeriodizationWeekPatch,
+import {
+  getNonStaticExerciseTags,
+  type AppSettings,
+  type Exercise,
+  type ExercisePeriodizationOverride,
+  type PeriodizationCycle,
+  type PeriodizationWeekPatch,
 } from '../../types/domain';
 import type { Exercise1RMSnapshot } from '../../domain/e1rm';
 import {
@@ -67,15 +68,21 @@ export function ExerciseOverrideSheet({
   const patchWeek = (weekIndex: number, patch: PeriodizationWeekPatch) => {
     setDraft((prev) => {
       if (!prev) return prev;
+      const mergedWeek: PeriodizationWeekPatch = {
+        ...(prev.weekOverrides[weekIndex] ?? {}),
+        ...patch,
+      };
+      for (const key of Object.keys(mergedWeek) as Array<keyof PeriodizationWeekPatch>) {
+        if (mergedWeek[key] === undefined) {
+          delete mergedWeek[key];
+        }
+      }
       return {
         ...prev,
         enabled: true,
         weekOverrides: {
           ...prev.weekOverrides,
-          [weekIndex]: {
-            ...(prev.weekOverrides[weekIndex] ?? {}),
-            ...patch,
-          },
+          [weekIndex]: mergedWeek,
         },
       };
     });
@@ -216,24 +223,51 @@ export function ExerciseOverrideSheet({
                       )}
                     </div>
 
-                    <div className="mt-2 flex flex-wrap items-center justify-between gap-2 rounded-lg bg-bg-input px-2.5 py-2 text-xs">
-                      <span className="font-mono font-semibold text-text-primary">
-                        {exercise.laterality === 'bilateral'
-                          ? `${formatWeight(
-                              rx.both?.recommendedWeight ?? null,
-                              exercise.includeBodyweight,
-                            )} кг`
-                          : `П ${formatWeight(rx.right?.recommendedWeight ?? null)} / Л ${formatWeight(
-                              rx.left?.recommendedWeight ?? null,
-                            )} кг`}
-                      </span>
-                      <span className="font-mono font-medium text-sky-400">
-                        {rx.week.effectiveSets}×{repsRange} повт. ·{' '}
-                        {rx.week.effectivePercentMin === rx.week.effectivePercentMax
-                          ? `${rx.week.effectivePercentMin}%`
-                          : `${rx.week.effectivePercentMin}–${rx.week.effectivePercentMax}%`}
-                      </span>
-                    </div>
+                      <div className="mt-2 flex flex-wrap items-center justify-between gap-2 rounded-lg bg-bg-input px-2.5 py-2 text-xs">
+                        <span className="font-mono font-semibold text-text-primary">
+                          {exercise.laterality === 'bilateral'
+                            ? `${formatWeight(
+                                rx.both?.recommendedWeight ?? null,
+                                exercise.includeBodyweight,
+                              )} кг`
+                            : `П ${formatWeight(rx.right?.recommendedWeight ?? null)} / Л ${formatWeight(
+                                rx.left?.recommendedWeight ?? null,
+                              )} кг`}
+                        </span>
+                        <span className="font-mono font-medium text-sky-400">
+                          {rx.week.effectiveSets}×{repsRange} повт. ·{' '}
+                          {rx.week.effectivePercentMin === rx.week.effectivePercentMax
+                            ? `${rx.week.effectivePercentMin}%`
+                            : `${rx.week.effectivePercentMin}–${rx.week.effectivePercentMax}%`}
+                        </span>
+                      </div>
+
+                      {getNonStaticExerciseTags(exercise).length > 0 && (
+                        <div className="mt-1.5 space-y-1">
+                          {getNonStaticExerciseTags(exercise).map((tag) => {
+                            const tagRx = rx.byTagId[tag.id];
+                            if (!tagRx) return null;
+                            return (
+                              <div
+                                key={tag.id}
+                                className="flex items-center justify-between gap-2 rounded-lg bg-bg-input/60 px-2.5 py-1 text-[11px]"
+                              >
+                                <span className="text-amber-400">{tag.name}</span>
+                                <span className="font-mono font-semibold text-text-secondary">
+                                  {exercise.laterality === 'bilateral'
+                                    ? `${formatWeight(
+                                        tagRx.both?.recommendedWeight ?? null,
+                                        exercise.includeBodyweight,
+                                      )} кг`
+                                    : `П ${formatWeight(tagRx.right?.recommendedWeight ?? null)} / Л ${formatWeight(
+                                        tagRx.left?.recommendedWeight ?? null,
+                                      )} кг`}
+                                </span>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
 
                     <div className="mt-2 grid grid-cols-3 gap-2">
                       <div>
@@ -278,10 +312,8 @@ export function ExerciseOverrideSheet({
                           integer
                           onCommit={(val) =>
                             patchWeek(idx, {
-                              targetRepsMin: Math.min(
-                                customWeek?.targetRepsMin ?? baseWeek.targetRepsMin,
-                                val,
-                              ),
+                              targetRepsMin:
+                                val < baseWeek.targetRepsMin ? val : undefined,
                               targetRepsMax: val,
                             })
                           }

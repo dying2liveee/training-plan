@@ -28,6 +28,7 @@ const benchExercise: Exercise = {
   manualStart1RM: 100,
   manualStart1RMRight: null,
   manualStart1RMLeft: null,
+  tags: [],
   createdAt: 1,
 };
 
@@ -41,6 +42,16 @@ const pronationExercise: Exercise = {
   manualStart1RM: null,
   manualStart1RMRight: 48,
   manualStart1RMLeft: 40,
+  tags: [
+    {
+      id: 'tag-strap',
+      name: 'Лямка',
+      isStatic: false,
+      manualStart1RM: null,
+      manualStart1RMRight: 60,
+      manualStart1RMLeft: 52,
+    },
+  ],
   createdAt: 1,
 };
 
@@ -48,12 +59,13 @@ const pullupExercise: Exercise = {
   id: 'ex-pullup',
   name: 'Подтягивания с весом',
   laterality: 'bilateral',
-  category: 'Тяга',
+  category: 'База',
   includeBodyweight: true,
   customRoundingStep: 1.25,
   manualStart1RM: 118,
   manualStart1RMRight: null,
   manualStart1RMLeft: null,
+  tags: [],
   createdAt: 1,
 };
 
@@ -75,6 +87,7 @@ function mockBilateralSnapshot(exId: string, current: number | null): Exercise1R
     right: null,
     left: null,
     asymmetryPercent: null,
+    byTagId: {},
   };
 }
 
@@ -82,6 +95,7 @@ function mockUnilateralSnapshot(
   exId: string,
   right: number | null,
   left: number | null,
+  byTagId: Exercise1RMSnapshot['byTagId'] = {},
 ): Exercise1RMSnapshot {
   return {
     exerciseId: exId,
@@ -110,6 +124,7 @@ function mockUnilateralSnapshot(
       history: [],
     },
     asymmetryPercent: null,
+    byTagId,
   };
 }
 
@@ -140,14 +155,26 @@ describe('reactive working weight prescription', () => {
     expect(w3.both?.targetSets).toBe(5);
   });
 
-  it('computes independent prescriptions for Right and Left hands using custom rounding step', () => {
+  it('computes independent prescriptions for Right and Left hands and per-tag 1RMs using custom rounding step', () => {
     const cycle = createDefault3Plus1Cycle('2026-11-01');
-    const snap = mockUnilateralSnapshot('ex-pronation', 48, 40);
+    const strapVariant = mockUnilateralSnapshot('ex-pronation', 60, 52);
+    const snap = mockUnilateralSnapshot('ex-pronation', 48, 40, {
+      'tag-strap': {
+        both: null,
+        right: strapVariant.right,
+        left: strapVariant.left,
+        asymmetryPercent: null,
+      },
+    });
 
     const p1 = calculateExercisePrescription(pronationExercise, snap, cycle, baseSettings, 0);
     expect(p1.right?.recommendedWeight).toBe(36.25);
     expect(p1.left?.recommendedWeight).toBe(30);
     expect(p1.right?.roundingStep).toBe(1.25);
+
+    // 75% of 60 = 45, 75% of 52 = 39 -> rounded to 1.25 = 38.75
+    expect(p1.byTagId['tag-strap']?.right?.recommendedWeight).toBe(45);
+    expect(p1.byTagId['tag-strap']?.left?.recommendedWeight).toBe(38.75);
   });
 
   it('flags assisted bodyweight prescription on deload with explicit assistanceKg and hint', () => {

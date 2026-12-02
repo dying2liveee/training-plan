@@ -2,11 +2,11 @@ import { useEffect, useMemo, useState } from 'react';
 import { Minus, Plus } from 'lucide-react';
 import {
   formatRir,
+  getExerciseTags,
   isRirExcludedFrom1RM,
   RIR_OPTIONS,
   type Exercise,
   type HandScope,
-  type SetTags,
   type WorkoutSet,
 } from '../../types/domain';
 import {
@@ -21,7 +21,10 @@ export interface SetDraft {
   weight: number;
   reps: number;
   rir: number | null;
-  tags: SetTags;
+  isWarmup: boolean;
+  tagId: string | null;
+  tagNameSnapshot: string | null;
+  isStatic: boolean;
 }
 
 export interface SetSubmitOptions {
@@ -36,20 +39,29 @@ interface SetEditorFormProps {
   initialValues?: SetDraft;
   /** Prefills weight & reps on initial mount (e.g. from the previous logged set) when initialValues is absent */
   defaultValues?: { weight: number; reps: number };
+  /** Initial custom tag selection on mount when initialValues is absent (e.g. preserved when switching hands) */
+  defaultTagId?: string | null;
   /** Shows the checkbox to duplicate this set to the opposite hand on unilateral exercises */
   allowDuplicateToOtherHand?: boolean;
   /** Incrementing token with draft values applied when user taps "Подставить" on the plan bar */
   externalFill?: { token: number; draft: SetDraft } | null;
+  /** Called whenever the selected custom tag changes (so parent card can update plan & previous result live) */
+  onTagChange?: (tagId: string | null) => void;
   submitLabel?: string;
   onSubmit: (draft: SetDraft, options?: SetSubmitOptions) => void;
   onCancel?: () => void;
 }
 
-function parseLocaleNumber(raw: string): number {
+const NUMERIC_RIR_OPTIONS: number[] = RIR_OPTIONS.filter(
+  (opt): opt is number => opt !== null,
+);
+
+function parseStrictLocaleNumber(raw: string): number | null {
   const normalized = raw.replace(',', '.').trim();
-  if (normalized === '' || normalized === '-' || normalized === '.') return 0;
+  if (normalized === '') return null;
+  if (!/^[+-]?(\d+(\.\d*)?|\.\d+)$/.test(normalized)) return null;
   const num = Number(normalized);
-  return Number.isFinite(num) ? num : 0;
+  return Number.isFinite(num) ? num : null;
 }
 
 export function SetEditorForm({
@@ -59,13 +71,17 @@ export function SetEditorForm({
   bodyweightKg,
   initialValues,
   defaultValues,
+  defaultTagId = null,
   allowDuplicateToOtherHand = false,
   externalFill,
+  onTagChange,
   submitLabel = 'Записать подход',
   onSubmit,
   onCancel,
 }: SetEditorFormProps) {
   const step = roundingStep > 0 ? roundingStep : 2.5;
+  const exerciseTags = useMemo(() => getExerciseTags(exercise), [exercise]);
+
   const [weightStr, setWeightStr] = useState<string>(() => {
     if (initialValues) return String(initialValues.weight);
     if (defaultValues) return String(defaultValues.weight);
@@ -76,14 +92,37 @@ export function SetEditorForm({
     if (defaultValues) return String(defaultValues.reps);
     return '';
   });
+  const [isWarmup, setIsWarmup] = useState<boolean>(
+    initialValues ? initialValues.isWarmup : false,
+  );
   const [rir, setRir] = useState<number | null>(
-    initialValues && !initialValues.tags.warmup ? initialValues.rir : null,
+    initialValues && !initialValues.isWarmup ? initialValues.rir : null,
   );
-  const [tags, setTags] = useState<SetTags>(
-    initialValues
-      ? { ...initialValues.tags }
-      : { strap: false, static: false, warmup: false },
-  );
+  const [tagId, setTagId] = useState<string | null>(() => {
+    if (initialValues) return initialValues.tagId;
+    if (defaultTagId && exerciseTags.some((t) => t.id === defaultTagId)) {
+      return defaultTagId;
+    }
+    return null;
+  });
+  const [archivedTagSnapshot, setArchivedTagSnapshot] = useState<{
+    id: string;
+    name: string;
+    isStatic: boolean;
+  } | null>(() => {
+    if (
+      initialValues?.tagId &&
+      !exerciseTags.some((t) => t.id === initialValues.tagId) &&
+      initialValues.tagNameSnapshot
+    ) {
+      return {
+        id: initialValues.tagId,
+        name: initialValues.tagNameSnapshot,
+        isStatic: initialValues.isStatic,
+      };
+    }
+    return null;
+  });
   const [applyToBothHands, setApplyToBothHands] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -92,26 +131,85 @@ export function SetEditorForm({
     exercise.laterality === 'unilateral' &&
     (hand === 'right' || hand === 'left');
 
+  const hasInitialValues = initialValues !== undefined;
+  const initWeight = initialValues?.weight;
+  const initReps = initialValues?.reps;
+  const initRir = initialValues?.rir ?? null;
+  const initWarmup = initialValues?.isWarmup ?? false;
+  const initTagId = initialValues?.tagId ?? null;
+  const initTagName = initialValues?.tagNameSnapshot ?? null;
+  const initStatic = initialValues?.isStatic ?? false;
+
   useEffect(() => {
-    if (initialValues) {
-      setWeightStr(String(initialValues.weight));
-      setRepsStr(String(initialValues.reps));
-      setRir(initialValues.tags.warmup ? null : initialValues.rir);
-      setTags({ ...initialValues.tags });
+    if (!hasInitialValues) return;
+    setWeightStr(String(initWeight));
+    setRepsStr(String(initReps));
+    setIsWarmup(initWarmup);
+    setRir(initWarmup ? null : initRir);
+    setTagId(initTagId);
+    if (initTagId && !exerciseTags.some((t) => t.id === initTagId) && initTagName) {
+      setArchivedTagSnapshot({
+        id: initTagId,
+        name: initTagName,
+        isStatic: initStatic,
+      });
+    } else {
+      setArchivedTagSnapshot(null);
     }
-  }, [initialValues]);
+  }, [
+    hasInitialValues,
+    initWeight,
+    initReps,
+    initRir,
+    initWarmup,
+    initTagId,
+    initTagName,
+    initStatic,
+    exerciseTags,
+  ]);
+
+  // If a selected tag was deleted from the exercise while adding a new set, reset cleanly to untagged
+  useEffect(() => {
+    if (hasInitialValues) return;
+    if (tagId !== null && !exerciseTags.some((t) => t.id === tagId)) {
+      setTagId(null);
+      onTagChange?.(null);
+    }
+  }, [hasInitialValues, tagId, exerciseTags, onTagChange]);
 
   useEffect(() => {
     if (!externalFill) return;
     setWeightStr(String(externalFill.draft.weight));
     setRepsStr(String(externalFill.draft.reps));
-    setRir(externalFill.draft.tags.warmup ? null : externalFill.draft.rir);
-    setTags({ ...externalFill.draft.tags });
+    setIsWarmup(externalFill.draft.isWarmup);
+    setRir(externalFill.draft.isWarmup ? null : externalFill.draft.rir);
+    setTagId(externalFill.draft.tagId);
     setError(null);
   }, [externalFill]);
 
-  const weightKg = parseLocaleNumber(weightStr);
-  const repsNum = Math.max(0, Math.round(parseLocaleNumber(repsStr)));
+  const selectedTag = useMemo(
+    () => (tagId ? exerciseTags.find((t) => t.id === tagId) ?? null : null),
+    [exerciseTags, tagId],
+  );
+
+  const isStatic = selectedTag
+    ? selectedTag.isStatic
+    : archivedTagSnapshot && archivedTagSnapshot.id === tagId
+      ? archivedTagSnapshot.isStatic
+      : false;
+
+  const selectedTagName = selectedTag
+    ? selectedTag.name
+    : archivedTagSnapshot && archivedTagSnapshot.id === tagId
+      ? archivedTagSnapshot.name
+      : null;
+
+  const trimmedWeight = weightStr.trim();
+  const parsedWeight = parseStrictLocaleNumber(weightStr);
+  const isWeightValid =
+    parsedWeight !== null || (exercise.includeBodyweight && trimmedWeight === '');
+  const weightKg = parsedWeight ?? 0;
+  const repsNum = Math.max(0, Math.round(parseStrictLocaleNumber(repsStr) ?? 0));
 
   const adjustWeight = (delta: number) => {
     const next = Number((weightKg + delta).toFixed(2));
@@ -126,20 +224,26 @@ export function SetEditorForm({
     setError(null);
   };
 
-  const toggleTag = (key: keyof SetTags) => {
-    setTags((prev) => {
-      const nextValue = !prev[key];
-      if (key === 'warmup' && nextValue) {
-        setRir(null);
-      }
-      return { ...prev, [key]: nextValue };
-    });
+  const handleSelectRir = (opt: number | null) => {
+    setIsWarmup(false);
+    setRir(opt);
   };
 
-  const effectiveRir = tags.warmup ? null : rir;
+  const handleSelectWarmup = () => {
+    setIsWarmup(true);
+    setRir(null);
+  };
+
+  const handleToggleTag = (clickedTagId: string) => {
+    const nextTagId = tagId === clickedTagId ? null : clickedTagId;
+    setTagId(nextTagId);
+    onTagChange?.(nextTagId);
+  };
+
+  const effectiveRir = isWarmup ? null : rir;
 
   const previewE1RM = useMemo(() => {
-    if (repsNum <= 0) return null;
+    if (!isWeightValid || repsNum <= 0) return null;
     const mockSet: WorkoutSet = {
       id: 'preview',
       exerciseId: exercise.id,
@@ -147,12 +251,27 @@ export function SetEditorForm({
       weight: weightKg,
       reps: repsNum,
       rir: effectiveRir,
-      tags,
+      isWarmup,
+      tagId,
+      tagNameSnapshot: selectedTagName,
+      isStatic,
       bodyweightKg,
       loggedAt: 0,
     };
     return calculateSetE1RM(mockSet, exercise, bodyweightKg);
-  }, [weightKg, repsNum, effectiveRir, tags, exercise, hand, bodyweightKg]);
+  }, [
+    isWeightValid,
+    weightKg,
+    repsNum,
+    effectiveRir,
+    isWarmup,
+    tagId,
+    selectedTagName,
+    isStatic,
+    exercise,
+    hand,
+    bodyweightKg,
+  ]);
 
   const effectiveTotalWeightKg = getEffectiveWeight(
     weightKg,
@@ -162,22 +281,24 @@ export function SetEditorForm({
 
   const highRepWarning =
     !isRirExcludedFrom1RM(effectiveRir) &&
-    !tags.static &&
-    !tags.warmup &&
-    !tags.strap &&
+    !isStatic &&
+    !isWarmup &&
     isHighRepEstimate(repsNum, effectiveRir);
   const exceedsMaxREff =
     !isRirExcludedFrom1RM(effectiveRir) &&
-    !tags.static &&
-    !tags.warmup &&
-    !tags.strap &&
+    !isStatic &&
+    !isWarmup &&
     repsNum + (effectiveRir as number) > MAX_ELIGIBLE_REFF;
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
+    if (!isWeightValid) {
+      setError('Укажите корректный вес');
+      return;
+    }
     if (repsNum <= 0) {
       setError(
-        tags.static ? 'Укажите длительность в секундах' : 'Укажите повторения',
+        isStatic ? 'Укажите длительность в секундах' : 'Укажите повторения',
       );
       return;
     }
@@ -194,7 +315,10 @@ export function SetEditorForm({
       weight: Number(weightKg.toFixed(2)),
       reps: repsNum,
       rir: effectiveRir,
-      tags: { ...tags },
+      isWarmup,
+      tagId,
+      tagNameSnapshot: selectedTagName,
+      isStatic,
     };
     if (canDuplicateHand && applyToBothHands) {
       onSubmit(payload, { applyToBothHands: true });
@@ -203,7 +327,23 @@ export function SetEditorForm({
     }
   };
 
-  const hasNonWarmupExclusion = tags.strap || tags.static;
+  const tagButtons = useMemo(() => {
+    const list = exerciseTags.map((t) => ({
+      id: t.id,
+      name: t.name,
+      isStatic: t.isStatic,
+      archived: false,
+    }));
+    if (archivedTagSnapshot) {
+      list.push({
+        id: archivedTagSnapshot.id,
+        name: archivedTagSnapshot.name,
+        isStatic: archivedTagSnapshot.isStatic,
+        archived: true,
+      });
+    }
+    return list;
+  }, [exerciseTags, archivedTagSnapshot]);
 
   return (
     <form onSubmit={handleSubmit} className="space-y-3">
@@ -250,7 +390,7 @@ export function SetEditorForm({
           </div>
           {exercise.includeBodyweight && (
             <div className="mt-1 text-center font-mono text-[10px] text-text-faint">
-              Всего: {formatWeight(effectiveTotalWeightKg)} кг
+              Всего: {isWeightValid ? `${formatWeight(effectiveTotalWeightKg)} кг` : '—'}
             </div>
           )}
         </div>
@@ -258,7 +398,7 @@ export function SetEditorForm({
         <div className="min-w-0 rounded-xl border border-border-muted bg-bg-elevated p-1.5 sm:p-2">
           <div className="mb-1.5 flex h-4 items-center justify-between px-0.5">
             <label className="truncate text-[11px] font-medium leading-none text-text-muted">
-              {tags.static ? 'Секунды' : 'Повторения'}
+              {isStatic ? 'Секунды' : 'Повторения'}
             </label>
           </div>
           <div className="flex items-center gap-1">
@@ -278,8 +418,8 @@ export function SetEditorForm({
                 setRepsStr(e.target.value.replace(/[^\d]/g, ''));
                 setError(null);
               }}
-              placeholder={tags.static ? '15' : '8'}
-              aria-label={tags.static ? 'Секунды' : 'Повторения'}
+              placeholder={isStatic ? '15' : '8'}
+              aria-label={isStatic ? 'Секунды' : 'Повторения'}
               className="h-11 w-full min-w-0 flex-1 rounded-xl border border-border-subtle bg-bg-input px-1 text-center font-mono text-base font-semibold text-text-primary placeholder:text-text-faint focus:border-sky-500/60 focus:outline-none"
             />
             <button
@@ -294,66 +434,104 @@ export function SetEditorForm({
         </div>
       </div>
 
-      {/* RIR selector (hidden when Warmup is active) */}
-      {!tags.warmup && (
+      {/* RIR selector (includes system "Разминка" option) */}
+      <div className="space-y-1.5">
+        <div className="flex items-center justify-between">
+          <span className="text-[11px] font-medium text-text-muted">
+            RIR (в запасе)
+          </span>
+          {isWarmup ? (
+            <span className="text-[11px] text-amber-400">разминка · без 1ПМ</span>
+          ) : isRirExcludedFrom1RM(rir) ? (
+            <span className="text-[11px] text-text-faint">без расчёта 1ПМ</span>
+          ) : null}
+        </div>
+
+        <div className="grid grid-cols-2 gap-1.5">
+          <button
+            type="button"
+            onClick={() => handleSelectRir(null)}
+            className={`min-h-[44px] rounded-xl border px-2 text-xs font-medium transition-colors active:scale-95 ${
+              !isWarmup && rir === null
+                ? 'border-sky-500/60 bg-sky-500/20 text-sky-400'
+                : 'border-border-subtle bg-bg-elevated text-text-muted hover:bg-surface-hover'
+            }`}
+          >
+            Нет
+          </button>
+          <button
+            type="button"
+            onClick={handleSelectWarmup}
+            className={`min-h-[44px] rounded-xl border px-2 text-xs font-medium transition-colors active:scale-95 ${
+              isWarmup
+                ? 'border-amber-500/50 bg-amber-500/15 text-amber-400'
+                : 'border-border-subtle bg-bg-elevated text-text-muted hover:bg-surface-hover'
+            }`}
+          >
+            Разминка
+          </button>
+        </div>
+
+        <div className="grid grid-cols-4 gap-1.5 sm:grid-cols-8">
+          {NUMERIC_RIR_OPTIONS.map((opt) => {
+            const active = !isWarmup && rir === opt;
+            const label = formatRir(opt);
+            return (
+              <button
+                key={label}
+                type="button"
+                onClick={() => handleSelectRir(opt)}
+                className={`min-h-[44px] rounded-xl border px-2 text-xs font-medium transition-colors active:scale-95 ${
+                  active
+                    ? 'border-sky-500/60 bg-sky-500/20 text-sky-400'
+                    : 'border-border-subtle bg-bg-elevated text-text-muted hover:bg-surface-hover'
+                }`}
+              >
+                {label}
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
+      {/* Custom Exercise Tags (single-select toggle; leave unselected for base/no tag) */}
+      {tagButtons.length > 0 && (
         <div>
           <div className="mb-1.5 flex items-center justify-between">
-            <span className="text-[11px] font-medium text-text-muted">
-              RIR (в запасе)
-            </span>
-            {isRirExcludedFrom1RM(rir) && (
-              <span className="text-[11px] text-text-faint">без расчёта 1ПМ</span>
+            <span className="text-[11px] font-medium text-text-muted">Теги</span>
+            {selectedTagName && (
+              <span className="text-[11px] text-text-faint">
+                {isStatic ? 'статика (сек.)' : 'свой 1ПМ'}
+              </span>
             )}
           </div>
-          <div className="grid grid-cols-3 gap-1.5 sm:grid-cols-9">
-            {RIR_OPTIONS.map((opt) => {
-              const active = rir === opt;
-              const label = formatRir(opt);
+          <div className="flex flex-wrap gap-1.5">
+            {tagButtons.map((tag) => {
+              const active = tagId === tag.id;
               return (
                 <button
-                  key={label}
+                  key={tag.id}
                   type="button"
-                  onClick={() => setRir(opt)}
-                  className={`min-h-[44px] rounded-xl border px-2 text-xs font-medium transition-colors active:scale-95 ${
+                  aria-pressed={active}
+                  onClick={() => handleToggleTag(tag.id)}
+                  className={`flex min-h-[44px] items-center justify-center gap-1.5 rounded-xl border px-3 text-xs font-medium transition-colors active:scale-95 ${
                     active
-                      ? 'border-sky-500/60 bg-sky-500/20 text-sky-400'
+                      ? tag.isStatic
+                        ? 'border-violet-500/50 bg-violet-500/15 text-violet-400'
+                        : 'border-amber-500/50 bg-amber-500/15 text-amber-400'
                       : 'border-border-subtle bg-bg-elevated text-text-muted hover:bg-surface-hover'
                   }`}
                 >
-                  {label}
+                  <span>{tag.name}</span>
+                  {tag.isStatic && (
+                    <span className="font-mono text-[10px] opacity-75">сек</span>
+                  )}
                 </button>
               );
             })}
           </div>
         </div>
       )}
-
-      {/* Modifier tags */}
-      <div className="grid grid-cols-3 gap-2">
-        {(
-          [
-            { key: 'strap', label: 'Лямка' },
-            { key: 'static', label: 'Статика' },
-            { key: 'warmup', label: 'Разминка' },
-          ] as const
-        ).map(({ key, label }) => {
-          const active = tags[key];
-          return (
-            <button
-              key={key}
-              type="button"
-              onClick={() => toggleTag(key)}
-              className={`flex min-h-[44px] items-center justify-center rounded-xl border px-2 text-xs font-medium transition-colors active:scale-95 ${
-                active
-                  ? 'border-amber-500/50 bg-amber-500/15 text-amber-400'
-                  : 'border-border-subtle bg-bg-elevated text-text-muted hover:bg-surface-hover'
-              }`}
-            >
-              {label}
-            </button>
-          );
-        })}
-      </div>
 
       {/* Dual-hand sync checkbox for unilateral exercises */}
       {canDuplicateHand && (
@@ -378,13 +556,13 @@ export function SetEditorForm({
       )}
 
       {/* Quiet contextual warnings only when relevant */}
-      {tags.warmup ? (
+      {isWarmup ? (
         <p className="text-[11px] text-text-muted">
           Разминочный подход — не учитывается в рабочих подходах и расчёте 1ПМ.
         </p>
-      ) : hasNonWarmupExclusion ? (
-        <p className="text-[11px] text-amber-400">
-          Тег исключает подход из расчёта базового 1ПМ.
+      ) : isStatic ? (
+        <p className="text-[11px] text-violet-400">
+          Статический тег — длительность в секундах, не участвует в расчёте 1ПМ.
         </p>
       ) : null}
       {exceedsMaxREff ? (

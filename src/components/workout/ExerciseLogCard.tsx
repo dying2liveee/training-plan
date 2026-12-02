@@ -11,6 +11,7 @@ import {
 } from 'lucide-react';
 import {
   formatRir,
+  getExerciseTags,
   type Exercise,
   type Hand,
   type HandScope,
@@ -18,7 +19,11 @@ import {
   type WorkoutSet,
 } from '../../types/domain';
 import { calculateSetE1RM } from '../../domain/e1rm';
-import { formatWeight, type ExercisePrescription } from '../../domain/periodization';
+import {
+  formatWeight,
+  getVariantPrescription,
+  type ExercisePrescription,
+} from '../../domain/periodization';
 import {
   countExerciseWorkingSets,
   formatRuDate,
@@ -61,7 +66,9 @@ export function ExerciseLogCard({
   onRemoveExercise,
 }: ExerciseLogCardProps) {
   const isUnilateral = exercise.laterality === 'unilateral';
+  const exerciseTags = useMemo(() => getExerciseTags(exercise), [exercise]);
   const [selectedHand, setSelectedHand] = useState<Hand>('right');
+  const [activeTagId, setActiveTagId] = useState<string | null>(null);
   const [collapsed, setCollapsed] = useState(false);
   const [editingSet, setEditingSet] = useState<WorkoutSet | null>(null);
   const [confirmRemove, setConfirmRemove] = useState(false);
@@ -71,6 +78,12 @@ export function ExerciseLogCard({
   } | null>(null);
 
   const activeHandScope: HandScope = isUnilateral ? selectedHand : 'both';
+
+  const activeTag = useMemo(
+    () => (activeTagId ? exerciseTags.find((t) => t.id === activeTagId) ?? null : null),
+    [exerciseTags, activeTagId],
+  );
+  const resolvedActiveTagId = activeTag ? activeTag.id : null;
 
   const exerciseSets = useMemo(
     () => session.sets.filter((s) => s.exerciseId === exercise.id),
@@ -83,15 +96,15 @@ export function ExerciseLogCard({
   );
 
   const rightWorkingCount = useMemo(
-    () => exerciseSets.filter((s) => s.hand === 'right' && !s.tags.warmup).length,
+    () => exerciseSets.filter((s) => s.hand === 'right' && !s.isWarmup).length,
     [exerciseSets],
   );
   const leftWorkingCount = useMemo(
-    () => exerciseSets.filter((s) => s.hand === 'left' && !s.tags.warmup).length,
+    () => exerciseSets.filter((s) => s.hand === 'left' && !s.isWarmup).length,
     [exerciseSets],
   );
   const bothWorkingCount = useMemo(
-    () => exerciseSets.filter((s) => s.hand === 'both' && !s.tags.warmup).length,
+    () => exerciseSets.filter((s) => s.hand === 'both' && !s.isWarmup).length,
     [exerciseSets],
   );
   const effectiveWorkingCount = useMemo(
@@ -99,23 +112,38 @@ export function ExerciseLogCard({
     [exerciseSets],
   );
   const lastLoggedDefaults = useMemo(
-    () => getLastLoggedWeightAndReps(session.sets, exercise.id, activeHandScope),
-    [session.sets, exercise.id, activeHandScope],
+    () =>
+      getLastLoggedWeightAndReps(
+        session.sets,
+        exercise.id,
+        activeHandScope,
+        resolvedActiveTagId,
+      ),
+    [session.sets, exercise.id, activeHandScope, resolvedActiveTagId],
   );
 
   const activeHandPrescription = useMemo(() => {
-    if (!prescription) return null;
-    if (!isUnilateral) return prescription.both;
-    return selectedHand === 'right' ? prescription.right : prescription.left;
-  }, [prescription, isUnilateral, selectedHand]);
+    if (!prescription || activeTag?.isStatic) return null;
+    const variantRx = getVariantPrescription(prescription, resolvedActiveTagId);
+    if (!variantRx) return null;
+    if (!isUnilateral) return variantRx.both;
+    return selectedHand === 'right' ? variantRx.right : variantRx.left;
+  }, [prescription, activeTag, resolvedActiveTagId, isUnilateral, selectedHand]);
 
   const previousResult = useMemo(
-    () => getPreviousExerciseResult(exercise, activeHandScope, allSessions, session.id),
-    [exercise, activeHandScope, allSessions, session.id],
+    () =>
+      getPreviousExerciseResult(
+        exercise,
+        activeHandScope,
+        allSessions,
+        session.id,
+        resolvedActiveTagId,
+      ),
+    [exercise, activeHandScope, allSessions, session.id, resolvedActiveTagId],
   );
 
   const roundingStep = exercise.customRoundingStep ?? globalRoundingStep;
-  const targetSets = activeHandPrescription?.targetSets ?? 0;
+  const targetSets = prescription?.week.effectiveSets ?? 0;
 
   const handleTriggerAutofill = () => {
     if (!activeHandPrescription) return;
@@ -125,7 +153,10 @@ export function ExerciseLogCard({
         weight: activeHandPrescription.recommendedWeight ?? 0,
         reps: activeHandPrescription.suggestedReps,
         rir: activeHandPrescription.targetRir,
-        tags: { strap: false, static: false, warmup: false },
+        isWarmup: false,
+        tagId: resolvedActiveTagId,
+        tagNameSnapshot: activeTag?.name ?? null,
+        isStatic: false,
       },
     });
   };
@@ -244,13 +275,12 @@ export function ExerciseLogCard({
                       setSelectedHand(id);
                       setExternalFill(null);
                     }}
-                    className={`flex min-h-[44px] items-center justify-center gap-2 rounded-lg px-3 text-sm font-semibold transition-colors active:scale-[0.98] ${
-                      active
-                        ? id === 'right'
-                          ? 'bg-sky-500/20 text-sky-400 ring-1 ring-sky-500/40'
-                          : 'bg-emerald-500/20 text-emerald-400 ring-1 ring-emerald-500/40'
-                        : 'text-text-muted hover:text-text-secondary'
-                    }`}
+                    className={`flex min-h-[44px] items-center justify-center gap-2 rounded-lg px-3 text-sm font-semibold transition-colors active:scale-[0.98] ${active
+                      ? id === 'right'
+                        ? 'bg-sky-500/20 text-sky-400 ring-1 ring-sky-500/40'
+                        : 'bg-emerald-500/20 text-emerald-400 ring-1 ring-emerald-500/40'
+                      : 'text-text-muted hover:text-text-secondary'
+                      }`}
                   >
                     <span>{label}</span>
                     <span className="rounded-md bg-black/15 px-1.5 py-0.5 font-mono text-xs">
@@ -263,73 +293,23 @@ export function ExerciseLogCard({
           )}
 
           {/* Unified Plan + 1-Tap Autofill Box */}
-          {activeHandPrescription && (
-            <div className="space-y-1.5 rounded-xl border border-border-muted bg-bg-elevated p-3">
+          {activeTag?.isStatic && prescription ? (
+            <div className="space-y-1.5 rounded-xl border border-violet-500/30 bg-bg-elevated p-3">
               <div className="flex items-center justify-between gap-2">
                 <div className="min-w-0">
                   <div className="flex flex-wrap items-baseline gap-2">
-                    <span className="font-mono text-base font-bold text-text-primary">
-                      {activeHandPrescription.hasWeight
-                        ? activeHandPrescription.weightMin !==
-                          activeHandPrescription.weightMax
-                          ? `${formatWeight(
-                              activeHandPrescription.weightMin,
-                              exercise.includeBodyweight,
-                            )}–${formatWeight(
-                              activeHandPrescription.weightMax,
-                              exercise.includeBodyweight,
-                            )} кг`
-                          : `${formatWeight(
-                              activeHandPrescription.recommendedWeight,
-                              exercise.includeBodyweight,
-                            )} кг`
-                        : 'Задайте 1ПМ'}
+                    <span className="text-sm font-semibold text-violet-400">
+                      Статика · {activeTag.name}
                     </span>
-                    <span className="font-mono text-sm font-medium text-text-secondary">
-                      {activeHandPrescription.targetSets}×
-                      {activeHandPrescription.targetRepsMin ===
-                      activeHandPrescription.targetRepsMax
-                        ? activeHandPrescription.targetRepsMin
-                        : `${activeHandPrescription.targetRepsMin}–${activeHandPrescription.targetRepsMax}`}
-                      {activeHandPrescription.targetRir !== null
-                        ? ` · RIR ${formatRir(activeHandPrescription.targetRir)}`
-                        : ''}
+                    <span className="font-mono text-xs text-text-secondary">
+                      План: {prescription.week.effectiveSets} подх.
                     </span>
                   </div>
-                  <div className="mt-0.5 font-mono text-[11px] text-text-faint">
-                    {activeHandPrescription.effectivePercentMin ===
-                    activeHandPrescription.effectivePercentMax
-                      ? `${activeHandPrescription.effectivePercentMin}%`
-                      : `${activeHandPrescription.effectivePercentMin}–${activeHandPrescription.effectivePercentMax}%`}{' '}
-                    от 1ПМ {activeHandPrescription.current1RM ?? '—'} кг
+                  <div className="mt-0.5 text-[11px] text-text-faint">
+                    Удержание в секундах (без расчёта 1ПМ)
                   </div>
                 </div>
-
-                <button
-                  type="button"
-                  onClick={handleTriggerAutofill}
-                  className="flex min-h-[44px] shrink-0 items-center gap-1.5 rounded-xl border border-sky-500/35 bg-sky-500/15 px-3 text-xs font-semibold text-sky-400 active:scale-95"
-                >
-                  <Sparkles className="h-3.5 w-3.5" />
-                  Подставить
-                </button>
               </div>
-
-              {activeHandPrescription.isAssistedWeight &&
-                activeHandPrescription.assistanceHint && (
-                  <p className="text-[11px] text-sky-400">
-                    {activeHandPrescription.assistanceHint}
-                  </p>
-                )}
-
-              {activeHandPrescription.isStale1RM && (
-                <p className="flex items-center gap-1 text-[11px] text-amber-400">
-                  <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
-                  1ПМ старше {activeHandPrescription.daysSinceLastValid} дн. — проверьте
-                  веса.
-                </p>
-              )}
-
               {previousResult && (
                 <div className="border-t border-border-muted pt-1.5 text-[11px] text-text-muted">
                   Прошлая ({formatRuDate(previousResult.date)}):{' '}
@@ -339,31 +319,119 @@ export function ExerciseLogCard({
                 </div>
               )}
             </div>
+          ) : (
+            activeHandPrescription && (
+              <div className="space-y-1.5 rounded-xl border border-border-muted bg-bg-elevated p-3">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="min-w-0">
+                    <div className="flex flex-wrap items-baseline gap-2">
+                      <span className="font-mono text-base font-bold text-text-primary">
+                        {activeHandPrescription.hasWeight
+                          ? activeHandPrescription.weightMin !==
+                            activeHandPrescription.weightMax
+                            ? `${formatWeight(
+                              activeHandPrescription.weightMin,
+                              exercise.includeBodyweight,
+                            )}–${formatWeight(
+                              activeHandPrescription.weightMax,
+                              exercise.includeBodyweight,
+                            )} кг`
+                            : `${formatWeight(
+                              activeHandPrescription.recommendedWeight,
+                              exercise.includeBodyweight,
+                            )} кг`
+                          : 'Задайте 1ПМ'}
+                      </span>
+                      <span className="font-mono text-sm font-medium text-text-secondary">
+                        {activeHandPrescription.targetSets}×
+                        {activeHandPrescription.targetRepsMin ===
+                          activeHandPrescription.targetRepsMax
+                          ? activeHandPrescription.targetRepsMin
+                          : `${activeHandPrescription.targetRepsMin}–${activeHandPrescription.targetRepsMax}`}
+                        {activeHandPrescription.targetRir !== null
+                          ? ` · RIR ${formatRir(activeHandPrescription.targetRir)}`
+                          : ''}
+                      </span>
+                    </div>
+                    <div className="mt-0.5 flex flex-wrap items-center gap-1.5 font-mono text-[11px] text-text-faint">
+                      <span>
+                        {activeHandPrescription.effectivePercentMin ===
+                          activeHandPrescription.effectivePercentMax
+                          ? `${activeHandPrescription.effectivePercentMin}%`
+                          : `${activeHandPrescription.effectivePercentMin}–${activeHandPrescription.effectivePercentMax}%`}{' '}
+                        от 1ПМ {activeHandPrescription.current1RM ?? '—'} кг
+                      </span>
+                      {activeTag && (
+                        <span className="rounded bg-amber-500/15 px-1.5 py-0.5 font-sans text-[10px] font-medium text-amber-400">
+                          {activeTag.name}
+                        </span>
+                      )}
+                    </div>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={handleTriggerAutofill}
+                    className="flex min-h-[44px] shrink-0 items-center gap-1.5 rounded-xl border border-sky-500/35 bg-sky-500/15 px-3 text-xs font-semibold text-sky-400 active:scale-95"
+                  >
+                    <Sparkles className="h-3.5 w-3.5" />
+                    Подставить
+                  </button>
+                </div>
+
+                {activeHandPrescription.isAssistedWeight &&
+                  activeHandPrescription.assistanceHint && (
+                    <p className="text-[11px] text-sky-400">
+                      {activeHandPrescription.assistanceHint}
+                    </p>
+                  )}
+
+                {activeHandPrescription.isStale1RM && (
+                  <p className="flex items-center gap-1 text-[11px] text-amber-400">
+                    <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                    1ПМ старше {activeHandPrescription.daysSinceLastValid} дн. — проверьте
+                    веса.
+                  </p>
+                )}
+
+                {previousResult && (
+                  <div className="border-t border-border-muted pt-1.5 text-[11px] text-text-muted">
+                    Прошлая ({formatRuDate(previousResult.date)}):{' '}
+                    <span className="font-mono font-medium text-text-secondary">
+                      {previousResult.topSetSummary}
+                    </span>
+                  </div>
+                )}
+              </div>
+            )
           )}
 
           {/* Logged Sets List (Warmups marked 'Р', working sets numbered #1, #2...) */}
           {visibleSets.length > 0 && (
             <div className="space-y-1.5">
               {visibleSets.map((set) => {
-                const isWarmup = set.tags.warmup;
+                const isWarmup = set.isWarmup;
                 if (!isWarmup) workingSeq += 1;
                 const badgeText = isWarmup ? 'Р' : `#${workingSeq}`;
                 const e1rm = calculateSetE1RM(set, exercise, session.bodyweightKg);
+                const tagLabel = set.tagId
+                  ? (exerciseTags.find((t) => t.id === set.tagId)?.name ??
+                    set.tagNameSnapshot ??
+                    null)
+                  : null;
                 return (
                   <div
                     key={set.id}
-                    className={`flex items-center justify-between gap-2 rounded-xl border px-3 py-1.5 ${
-                      isWarmup
-                        ? 'border-border-muted bg-bg-elevated/60 text-text-muted'
-                        : 'border-border-muted bg-surface-alt text-text-primary'
-                    }`}
+                    className={`flex items-center justify-between gap-2 rounded-xl border px-3 py-1.5 ${isWarmup
+                      ? 'border-border-muted bg-bg-elevated/60 text-text-muted'
+                      : 'border-border-muted bg-surface-alt text-text-primary'
+                      }`}
                   >
                     <div className="min-w-0 flex-1">
                       <div className="flex flex-wrap items-center gap-2">
                         <span
-                          className={`w-6 font-mono text-xs ${
-                            isWarmup ? 'text-text-faint' : 'text-text-muted'
-                          }`}
+                          className={`w-6 font-mono text-xs ${isWarmup ? 'text-text-faint' : 'text-text-muted'
+                            }`}
                         >
                           {badgeText}
                         </span>
@@ -371,7 +439,7 @@ export function ExerciseLogCard({
                           {formatWeight(set.weight, exercise.includeBodyweight)} кг
                         </span>
                         <span className="font-mono text-sm text-text-secondary">
-                          {set.tags.static ? `${set.reps}с` : `× ${set.reps}`}
+                          {set.isStatic ? `${set.reps}с` : `× ${set.reps}`}
                         </span>
                         {!isWarmup && set.rir !== null && (
                           <span className="rounded bg-surface-hover px-1.5 py-0.5 font-mono text-[11px] text-sky-400">
@@ -381,16 +449,21 @@ export function ExerciseLogCard({
                         {isWarmup && (
                           <span className="text-[11px] text-text-faint">Разминка</span>
                         )}
-                        {set.tags.strap && (
-                          <span className="text-[11px] text-amber-400">Лямка</span>
-                        )}
-                        {set.tags.static && (
-                          <span className="text-[11px] text-violet-400">Статика</span>
+                        {tagLabel && (
+                          <span
+                            className={`rounded px-1.5 py-0.5 text-[11px] font-medium ${
+                              set.isStatic
+                                ? 'bg-violet-500/15 text-violet-400'
+                                : 'bg-amber-500/15 text-amber-400'
+                            }`}
+                          >
+                            {tagLabel}
+                          </span>
                         )}
                       </div>
                       {e1rm !== null && (
                         <div className="pl-8 font-mono text-[11px] text-emerald-400">
-                          1ПМ: {e1rm} кг
+                          1ПМ{tagLabel ? ` (${tagLabel})` : ''}: {e1rm} кг
                         </div>
                       )}
                     </div>
@@ -427,8 +500,10 @@ export function ExerciseLogCard({
             roundingStep={roundingStep}
             bodyweightKg={session.bodyweightKg}
             defaultValues={lastLoggedDefaults}
+            defaultTagId={resolvedActiveTagId}
             allowDuplicateToOtherHand={isUnilateral}
             externalFill={externalFill}
+            onTagChange={setActiveTagId}
             onSubmit={(draft, opts) =>
               onAddSet(activeHandScope, draft, opts?.applyToBothHands)
             }
@@ -441,16 +516,16 @@ export function ExerciseLogCard({
         open={editingSet !== null}
         onClose={() => setEditingSet(null)}
         title="Редактировать подход"
-        subtitle={`${exercise.name}${
-          isUnilateral
-            ? editingSet?.hand === 'right'
-              ? ' · Правая рука'
-              : ' · Левая рука'
-            : ''
-        }`}
+        subtitle={`${exercise.name}${isUnilateral
+          ? editingSet?.hand === 'right'
+            ? ' · Правая рука'
+            : ' · Левая рука'
+          : ''
+          }`}
       >
         {editingSet && (
           <SetEditorForm
+            key={editingSet.id}
             exercise={exercise}
             hand={editingSet.hand}
             roundingStep={roundingStep}
@@ -459,7 +534,10 @@ export function ExerciseLogCard({
               weight: editingSet.weight,
               reps: editingSet.reps,
               rir: editingSet.rir,
-              tags: editingSet.tags,
+              isWarmup: editingSet.isWarmup,
+              tagId: editingSet.tagId,
+              tagNameSnapshot: editingSet.tagNameSnapshot ?? null,
+              isStatic: editingSet.isStatic,
             }}
             submitLabel="Сохранить"
             onCancel={() => setEditingSet(null)}

@@ -1,10 +1,11 @@
 import { useEffect, useState } from 'react';
 import { Trash2 } from 'lucide-react';
-import type {
-  Exercise,
-  Goal,
-  GoalMetricMode,
-  HandScope,
+import {
+  getNonStaticExerciseTags,
+  type Exercise,
+  type Goal,
+  type GoalMetricMode,
+  type HandScope,
 } from '../../types/domain';
 import { BottomSheet } from '../common/BottomSheet';
 import { ConfirmSheet } from '../common/ConfirmSheet';
@@ -29,6 +30,7 @@ export function GoalEditorSheet({
 }: GoalEditorSheetProps) {
   const [title, setTitle] = useState('');
   const [exerciseId, setExerciseId] = useState<string>('');
+  const [tagId, setTagId] = useState<string | null>(null);
   const [hand, setHand] = useState<HandScope>('both');
   const [metricMode, setMetricMode] = useState<GoalMetricMode>('e1rm');
   const [targetValue, setTargetValue] = useState<number>(100);
@@ -45,6 +47,7 @@ export function GoalEditorSheet({
     if (initialGoal) {
       setTitle(initialGoal.title);
       setExerciseId(initialGoal.exerciseId ?? '');
+      setTagId(initialGoal.tagId ?? null);
       setHand(initialGoal.hand);
       setMetricMode(initialGoal.metricMode);
       setTargetValue(initialGoal.targetValue);
@@ -55,6 +58,7 @@ export function GoalEditorSheet({
       const firstEx = exercises[0];
       setTitle('');
       setExerciseId(firstEx?.id ?? '');
+      setTagId(null);
       setHand(firstEx?.laterality === 'unilateral' ? 'right' : 'both');
       setMetricMode(firstEx ? 'e1rm' : 'manual');
       setTargetValue(100);
@@ -65,9 +69,13 @@ export function GoalEditorSheet({
   }, [open, initialGoal, exercises]);
 
   const selectedExercise = exercises.find((e) => e.id === exerciseId) ?? null;
+  const availableNonStaticTags = getNonStaticExerciseTags(selectedExercise);
+  const selectedTag =
+    tagId ? availableNonStaticTags.find((t) => t.id === tagId) ?? null : null;
 
   const handleExerciseChange = (nextId: string) => {
     setExerciseId(nextId);
+    setTagId(null);
     setError(null);
     if (nextId === '__bodyweight__') {
       setMetricMode('bodyweight');
@@ -99,20 +107,27 @@ export function GoalEditorSheet({
 
     const isBodyweightGoal = metricMode === 'bodyweight';
     const resolvedUnit = metricMode === 'asymmetry' ? '%' : unit.trim() || 'кг';
+    const resolvedTagId = !isBodyweightGoal && selectedExercise && selectedTag ? selectedTag.id : null;
+    const exLabel = selectedExercise
+      ? selectedTag
+        ? `${selectedExercise.name} (${selectedTag.name})`
+        : selectedExercise.name
+      : '';
     const resolvedTitle =
       title.trim() ||
       (isBodyweightGoal
         ? `Вес тела — ${targetValue} кг`
         : selectedExercise
           ? metricMode === 'asymmetry'
-            ? `${selectedExercise.name}: асимметрия ≤ ${targetValue}%`
-            : `${selectedExercise.name} — ${targetValue} ${resolvedUnit}`
+            ? `${exLabel}: асимметрия ≤ ${targetValue}%`
+            : `${exLabel} — ${targetValue} ${resolvedUnit}`
           : `Цель — ${targetValue} ${resolvedUnit}`);
 
     onSave({
       id: initialGoal?.id,
       title: resolvedTitle,
       exerciseId: !isBodyweightGoal && selectedExercise ? selectedExercise.id : null,
+      tagId: resolvedTagId,
       hand:
         !isBodyweightGoal && selectedExercise
           ? selectedExercise.laterality === 'unilateral' && metricMode !== 'asymmetry'
@@ -180,6 +195,41 @@ export function GoalEditorSheet({
               ))}
             </select>
           </div>
+
+          {selectedExercise && availableNonStaticTags.length > 0 && metricMode !== 'bodyweight' && (
+            <div>
+              <label className="mb-1.5 block text-xs font-medium text-text-muted">
+                Вариант / тег (чей 1ПМ отслеживать)
+              </label>
+              <div className="flex flex-wrap gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => setTagId(null)}
+                  className={`min-h-[42px] rounded-xl border px-3 text-xs font-medium transition-colors ${
+                    selectedTag === null
+                      ? 'border-sky-500/60 bg-sky-500/20 text-sky-400'
+                      : 'border-border-subtle bg-bg-elevated text-text-muted'
+                  }`}
+                >
+                  Основной
+                </button>
+                {availableNonStaticTags.map((t) => (
+                  <button
+                    key={t.id}
+                    type="button"
+                    onClick={() => setTagId(t.id)}
+                    className={`min-h-[42px] rounded-xl border px-3 text-xs font-medium transition-colors ${
+                      selectedTag?.id === t.id
+                        ? 'border-amber-500/50 bg-amber-500/15 text-amber-400'
+                        : 'border-border-subtle bg-bg-elevated text-text-muted'
+                    }`}
+                  >
+                    {t.name}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
 
           {selectedExercise?.laterality === 'unilateral' && (
             <div className="space-y-2">

@@ -12,6 +12,7 @@ import {
   type E1RMHistoryPoint,
   type Exercise1RMSnapshot,
   getEffectiveWeight,
+  getVariant1RMSnapshot,
   round2,
 } from './e1rm';
 
@@ -64,7 +65,7 @@ export function countExerciseWorkingSets(sets: WorkoutSet[]): number {
   let leftCount = 0;
 
   for (const s of sets) {
-    if (s.tags.warmup) continue;
+    if (s.isWarmup) continue;
     if (s.hand === 'right') rightCount += 1;
     else if (s.hand === 'left') leftCount += 1;
     else bothCount += 1;
@@ -79,7 +80,7 @@ export function countExerciseWorkingSets(sets: WorkoutSet[]): number {
 export function countSessionWorkingSets(sets: WorkoutSet[]): number {
   const byExercise = new Map<string, WorkoutSet[]>();
   for (const s of sets) {
-    if (s.tags.warmup) continue;
+    if (s.isWarmup) continue;
     const list = byExercise.get(s.exerciseId);
     if (list) list.push(s);
     else byExercise.set(s.exerciseId, [s]);
@@ -93,26 +94,37 @@ export function countSessionWorkingSets(sets: WorkoutSet[]): number {
 }
 
 /**
- * Finds the most recently logged set's weight & reps in a session for a given exercise & hand.
- * Falls back to the other hand's last set in the same exercise if the selected hand has no sets yet.
+ * Finds the most recently logged set's weight & reps in a session for a given exercise, hand, and tag.
+ * Prefers matching tag & hand, falling back gracefully across hand and tag.
  */
 export function getLastLoggedWeightAndReps(
   sets: WorkoutSet[],
   exerciseId: string,
   hand: HandScope,
+  tagId: string | null = null,
 ): { weight: number; reps: number } | undefined {
-  let fallbackAnyHand: WorkoutSet | undefined;
-  let matchingHand: WorkoutSet | undefined;
+  const targetTagId = tagId ?? null;
+  let exactMatch: WorkoutSet | undefined;
+  let sameTagAnyHand: WorkoutSet | undefined;
+  let sameHandAnyTag: WorkoutSet | undefined;
+  let anyMatch: WorkoutSet | undefined;
 
   for (const s of sets) {
     if (s.exerciseId !== exerciseId) continue;
-    fallbackAnyHand = s;
+    const sTagId = s.tagId ?? null;
+    anyMatch = s;
     if (s.hand === hand) {
-      matchingHand = s;
+      sameHandAnyTag = s;
+    }
+    if (sTagId === targetTagId) {
+      sameTagAnyHand = s;
+      if (s.hand === hand) {
+        exactMatch = s;
+      }
     }
   }
 
-  const chosen = matchingHand ?? fallbackAnyHand;
+  const chosen = exactMatch ?? sameTagAnyHand ?? sameHandAnyTag ?? anyMatch;
   return chosen ? { weight: chosen.weight, reps: chosen.reps } : undefined;
 }
 
@@ -181,25 +193,31 @@ export function compute30DayDelta(
 
 /**
  * Finds the most recent completed workout session containing sets
- * for the given exercise & hand, excluding `excludeSessionId`.
+ * for the given exercise, hand, and tag variant (`tagId = null` = untagged base),
+ * excluding `excludeSessionId`.
  */
 export function getPreviousExerciseResult(
   exercise: Exercise,
   hand: HandScope,
   sessions: WorkoutSession[],
   excludeSessionId?: string,
+  tagId: string | null = null,
 ): PreviousExerciseSessionResult | null {
+  const targetTagId = tagId ?? null;
   const candidates = sessions
     .filter((s) => s.id !== excludeSessionId && s.finishedAt !== null)
     .sort((a, b) => b.startedAt - a.startedAt);
 
   for (const session of candidates) {
     const matchingSets = session.sets.filter(
-      (set) => set.exerciseId === exercise.id && set.hand === hand,
+      (set) =>
+        set.exerciseId === exercise.id &&
+        set.hand === hand &&
+        (set.tagId ?? null) === targetTagId,
     );
     if (matchingSets.length === 0) continue;
 
-    const working = matchingSets.filter((s) => !s.tags.warmup);
+    const working = matchingSets.filter((s) => !s.isWarmup);
     const pool = working.length > 0 ? working : matchingSets;
 
     const top = pool.reduce((best, cur) => {
@@ -208,11 +226,15 @@ export function getPreviousExerciseResult(
       return best;
     }, pool[0]);
 
-    const rirPart = top.rir !== null ? ` · RIR ${formatRir(top.rir)}` : '';
+    const rirPart = top.isWarmup
+      ? ' · Разминка'
+      : top.rir !== null
+        ? ` · RIR ${formatRir(top.rir)}`
+        : '';
     const weightLabel = exercise.includeBodyweight
       ? `${top.weight >= 0 ? '+' : ''}${top.weight}`
       : `${top.weight}`;
-    const topSetSummary = top.tags.static
+    const topSetSummary = top.isStatic
       ? `${weightLabel} кг · ${top.reps}с${rirPart}`
       : `${weightLabel} кг × ${top.reps}${rirPart}`;
 
@@ -250,9 +272,10 @@ export function buildWeeklyVolumeSeries(
 
   for (const session of completed) {
     const hasCycleMeta = session.cycleNumber !== null && session.weekIndex !== null;
+    const isoWeek = getIsoWeekYearAndNumber(session.date);
     const key = hasCycleMeta
       ? `${session.cycleId ?? 'nocycle'}-c${session.cycleNumber}-w${session.weekIndex}`
-      : `d-${session.date.slice(0, 4)}-w${getIsoWeekNumber(session.date)}`;
+      : `d-${isoWeek.year}-w${String(isoWeek.week).padStart(2, '0')}`;
 
     const label = hasCycleMeta
       ? `Ц${session.cycleNumber}·Н${(session.weekIndex as number) + 1}`
@@ -280,9 +303,9 @@ export function buildWeeklyVolumeSeries(
     existing.workingSets += countSessionWorkingSets(session.sets);
 
     for (const set of session.sets) {
-      if (set.tags.warmup) continue;
+      if (set.isWarmup) continue;
 
-      if (set.tags.static) {
+      if (set.isStatic) {
         existing.staticSeconds += Math.max(0, set.reps);
         continue;
       }
@@ -301,19 +324,25 @@ export function buildWeeklyVolumeSeries(
     buckets.set(key, existing);
   }
 
-  return Array.from(buckets.values()).map((pt) => ({
-    ...pt,
-    tonnageKg: Math.round(pt.tonnageKg),
-  }));
+  return Array.from(buckets.values())
+    .sort((a, b) => a.latestDate.localeCompare(b.latestDate))
+    .map((pt) => ({
+      ...pt,
+      tonnageKg: Math.round(pt.tonnageKg),
+    }));
 }
 
-function getIsoWeekNumber(isoDate: string): number {
+function getIsoWeekYearAndNumber(isoDate: string): { year: number; week: number } {
   const d = new Date(`${isoDate}T00:00:00Z`);
-  if (Number.isNaN(d.getTime())) return 1;
+  if (Number.isNaN(d.getTime())) {
+    return { year: Number(isoDate.slice(0, 4)) || 0, week: 1 };
+  }
   const dayNum = d.getUTCDay() || 7;
   d.setUTCDate(d.getUTCDate() + 4 - dayNum);
-  const yearStart = new Date(Date.UTC(d.getUTCFullYear(), 0, 1));
-  return Math.ceil(((d.getTime() - yearStart.getTime()) / 86400000 + 1) / 7);
+  const isoYear = d.getUTCFullYear();
+  const yearStart = new Date(Date.UTC(isoYear, 0, 1));
+  const week = Math.ceil(((d.getTime() - yearStart.getTime()) / 86400000 + 1) / 7);
+  return { year: isoYear, week };
 }
 
 /**
@@ -338,17 +367,20 @@ export function evaluateGoalProgress(
     currentValue = goal.manualCurrentValue ?? null;
   } else {
     const snap = snapshotsByExerciseId.get(goal.exerciseId);
-    if (snap) {
+    const variant = getVariant1RMSnapshot(snap, goal.tagId ?? null);
+    if (variant) {
       if (goal.metricMode === 'asymmetry') {
         currentValue =
-          snap.asymmetryPercent != null ? round2(Math.abs(snap.asymmetryPercent)) : null;
+          variant.asymmetryPercent != null
+            ? round2(Math.abs(variant.asymmetryPercent))
+            : null;
       } else {
         const resolved =
           goal.hand === 'right'
-            ? snap.right
+            ? variant.right
             : goal.hand === 'left'
-              ? snap.left
-              : snap.both;
+              ? variant.left
+              : variant.both;
         if (resolved?.current != null) {
           if (goal.metricMode === 'added_e1rm') {
             currentValue =

@@ -19,7 +19,7 @@ import {
   Search,
   Target,
 } from 'lucide-react';
-import { createId, db } from '../../db/database';
+import { createId, db, patchWorkoutSafely } from '../../db/database';
 import {
   buildWeeklyVolumeSeries,
   compute30DayDelta,
@@ -32,8 +32,19 @@ import {
   type ChartPeriod,
   type Delta30Days,
 } from '../../domain/analytics';
+import {
+  daysBetweenIsoDates,
+  getVariant1RMSnapshot,
+} from '../../domain/e1rm';
 import type { AppDataState } from '../../hooks/useAppData';
-import type { Goal, WorkoutSession } from '../../types/domain';
+import {
+  getExerciseTags,
+  getNonStaticExerciseTags,
+  type Exercise,
+  type Goal,
+  type PeriodizationCycle,
+  type WorkoutSession,
+} from '../../types/domain';
 import { BottomSheet } from '../common/BottomSheet';
 import { WorkoutDetailSheet } from '../workout/WorkoutDetailSheet';
 import { GoalEditorSheet } from './GoalEditorSheet';
@@ -78,6 +89,15 @@ function formatTsDate(ts: number): string {
   return formatRuDate(iso);
 }
 
+function isDateInActiveWeek(
+  isoDate: string,
+  cycle: PeriodizationCycle | null,
+): boolean {
+  if (!cycle?.weekStartedAt) return false;
+  const diff = daysBetweenIsoDates(cycle.weekStartedAt, isoDate);
+  return diff >= 0 && diff < 7;
+}
+
 export function ProgressTab({ data, onNotify }: ProgressTabProps) {
   const {
     exercises,
@@ -95,6 +115,9 @@ export function ProgressTab({ data, onNotify }: ProgressTabProps) {
   const [selectedExerciseId, setSelectedExerciseId] = useState<string>(
     () => exercises[0]?.id ?? '',
   );
+  const [selectedTagIdByExercise, setSelectedTagIdByExercise] = useState<
+    Record<string, string | null>
+  >({});
   const [chartPeriod, setChartPeriod] = useState<ChartPeriod>('3m');
   const [historySearch, setHistorySearch] = useState('');
   const [visibleCount, setVisibleCount] = useState(HISTORY_PAGE_SIZE);
@@ -106,48 +129,98 @@ export function ProgressTab({ data, onNotify }: ProgressTabProps) {
   const [retroOpen, setRetroOpen] = useState(false);
   const [retroDate, setRetroDate] = useState(getTodayIsoDate());
   const [retroDayId, setRetroDayId] = useState('');
+  const [retroAttachToCycle, setRetroAttachToCycle] = useState(false);
 
   const activeExercise = useMemo(
     () => exercises.find((e) => e.id === selectedExerciseId) ?? exercises[0] ?? null,
     [exercises, selectedExerciseId],
   );
 
+  const resolveSelectedTagId = (ex: Exercise | null): string | null => {
+    if (!ex) return null;
+    const raw = selectedTagIdByExercise[ex.id] ?? null;
+    if (!raw) return null;
+    return getNonStaticExerciseTags(ex).some((t) => t.id === raw) ? raw : null;
+  };
+
+  const activeTagId = resolveSelectedTagId(activeExercise);
+  const activeNonStaticTags = useMemo(
+    () => getNonStaticExerciseTags(activeExercise),
+    [activeExercise],
+  );
+  const activeTag = useMemo(
+    () =>
+      activeTagId
+        ? activeNonStaticTags.find((t) => t.id === activeTagId) ?? null
+        : null,
+    [activeNonStaticTags, activeTagId],
+  );
+
+  const handleSelectVariant = (exerciseId: string, tagId: string | null) => {
+    setSelectedExerciseId(exerciseId);
+    setSelectedTagIdByExercise((prev) => ({
+      ...prev,
+      [exerciseId]: tagId,
+    }));
+  };
+
   const activeSnapshot = activeExercise
     ? snapshotsByExerciseId.get(activeExercise.id) ?? null
     : null;
 
-  const deltaByExerciseId = useMemo(() => {
+  const activeVariantSnapshot = useMemo(
+    () => getVariant1RMSnapshot(activeSnapshot, activeTagId),
+    [activeSnapshot, activeTagId],
+  );
+
+  const variantSummaryByExerciseId = useMemo(() => {
     const map = new Map<
       string,
-      { both: Delta30Days | null; right: Delta30Days | null; left: Delta30Days | null }
+      {
+        selectedTagId: string | null;
+        variant: ReturnType<typeof getVariant1RMSnapshot>;
+        bothDelta: Delta30Days | null;
+        rightDelta: Delta30Days | null;
+        leftDelta: Delta30Days | null;
+      }
     >();
     for (const ex of exercises) {
       const snap = snapshotsByExerciseId.get(ex.id);
       if (!snap) continue;
+      const rawTagId = selectedTagIdByExercise[ex.id] ?? null;
+      const validTagId =
+        rawTagId && getNonStaticExerciseTags(ex).some((t) => t.id === rawTagId)
+          ? rawTagId
+          : null;
+      const variant = getVariant1RMSnapshot(snap, validTagId);
       if (ex.laterality === 'bilateral') {
         map.set(ex.id, {
-          both: snap.both ? compute30DayDelta(snap.both.history) : null,
-          right: null,
-          left: null,
+          selectedTagId: validTagId,
+          variant,
+          bothDelta: variant?.both ? compute30DayDelta(variant.both.history) : null,
+          rightDelta: null,
+          leftDelta: null,
         });
       } else {
         map.set(ex.id, {
-          both: null,
-          right: snap.right ? compute30DayDelta(snap.right.history) : null,
-          left: snap.left ? compute30DayDelta(snap.left.history) : null,
+          selectedTagId: validTagId,
+          variant,
+          bothDelta: null,
+          rightDelta: variant?.right ? compute30DayDelta(variant.right.history) : null,
+          leftDelta: variant?.left ? compute30DayDelta(variant.left.history) : null,
         });
       }
     }
     return map;
-  }, [exercises, snapshotsByExerciseId]);
+  }, [exercises, snapshotsByExerciseId, selectedTagIdByExercise]);
 
   const cutoffIso = useMemo(() => getPeriodCutoffIso(chartPeriod), [chartPeriod]);
 
   const e1rmChartData = useMemo(() => {
-    if (!activeExercise || !activeSnapshot) return [];
+    if (!activeExercise || !activeVariantSnapshot) return [];
 
     if (activeExercise.laterality === 'bilateral') {
-      return (activeSnapshot.both?.history ?? [])
+      return (activeVariantSnapshot.both?.history ?? [])
         .filter((pt) => !cutoffIso || pt.date >= cutoffIso)
         .map((pt) => ({
           ts: Date.parse(`${pt.date}T12:00:00Z`),
@@ -161,7 +234,7 @@ export function ProgressTab({ data, onNotify }: ProgressTabProps) {
       { ts: number; date: string; right?: number; left?: number }
     >();
 
-    for (const pt of activeSnapshot.right?.history ?? []) {
+    for (const pt of activeVariantSnapshot.right?.history ?? []) {
       if (cutoffIso && pt.date < cutoffIso) continue;
       const existing = byDate.get(pt.date) ?? {
         ts: Date.parse(`${pt.date}T12:00:00Z`),
@@ -171,7 +244,7 @@ export function ProgressTab({ data, onNotify }: ProgressTabProps) {
       byDate.set(pt.date, existing);
     }
 
-    for (const pt of activeSnapshot.left?.history ?? []) {
+    for (const pt of activeVariantSnapshot.left?.history ?? []) {
       if (cutoffIso && pt.date < cutoffIso) continue;
       const existing = byDate.get(pt.date) ?? {
         ts: Date.parse(`${pt.date}T12:00:00Z`),
@@ -182,7 +255,7 @@ export function ProgressTab({ data, onNotify }: ProgressTabProps) {
     }
 
     return Array.from(byDate.values()).sort((a, b) => a.ts - b.ts);
-  }, [activeExercise, activeSnapshot, cutoffIso]);
+  }, [activeExercise, activeVariantSnapshot, cutoffIso]);
 
   const weeklyVolumeData = useMemo(
     () =>
@@ -208,7 +281,19 @@ export function ProgressTab({ data, onNotify }: ProgressTabProps) {
         const exNames = w.exerciseIds
           .map((id) => exercisesById.get(id)?.name ?? '')
           .join(' ');
-        const hay = `${w.programDayName} ${w.notes} ${w.weekName ?? ''} ${w.date} ${exNames}`.toLowerCase();
+        const tagNames = w.sets
+          .map((s) => {
+            if (!s.tagId) return '';
+            const ex = exercisesById.get(s.exerciseId);
+            return (
+              getExerciseTags(ex).find((t) => t.id === s.tagId)?.name ??
+              s.tagNameSnapshot ??
+              ''
+            );
+          })
+          .join(' ');
+        const hay =
+          `${w.programDayName} ${w.notes} ${w.weekName ?? ''} ${w.date} ${exNames} ${tagNames}`.toLowerCase();
         return hay.includes(q);
       })
       .sort((a, b) => b.startedAt - a.startedAt);
@@ -231,6 +316,7 @@ export function ProgressTab({ data, onNotify }: ProgressTabProps) {
       id: payload.id ?? createId('goal'),
       title: payload.title,
       exerciseId: payload.exerciseId,
+      tagId: payload.tagId ?? null,
       hand: payload.hand,
       targetValue: payload.targetValue,
       startValue: payload.startValue,
@@ -262,7 +348,9 @@ export function ProgressTab({ data, onNotify }: ProgressTabProps) {
     e.preventDefault();
     const day = programDays.find((d) => d.id === retroDayId) ?? null;
     const currentWeek =
-      activeCycle && activeCycle.weeks[activeCycle.activeWeekIndex]
+      retroAttachToCycle &&
+      activeCycle &&
+      activeCycle.weeks[activeCycle.activeWeekIndex]
         ? activeCycle.weeks[activeCycle.activeWeekIndex]
         : null;
     const startTs = isoDateToLocalTimestamp(retroDate, null, 18);
@@ -275,9 +363,9 @@ export function ProgressTab({ data, onNotify }: ProgressTabProps) {
       programDayName: day?.name ?? 'Прошлая тренировка',
       exerciseIds: day ? [...day.exerciseIds] : [],
       sets: [],
-      cycleId: activeCycle?.id ?? null,
-      cycleNumber: activeCycle?.cycleNumber ?? null,
-      weekIndex: activeCycle?.activeWeekIndex ?? null,
+      cycleId: retroAttachToCycle ? (activeCycle?.id ?? null) : null,
+      cycleNumber: retroAttachToCycle ? (activeCycle?.cycleNumber ?? null) : null,
+      weekIndex: retroAttachToCycle ? (activeCycle?.activeWeekIndex ?? null) : null,
       weekName: currentWeek?.name ?? null,
       weekPhase: currentWeek?.phase ?? null,
       bodyweightKg: settings?.bodyweightKg ?? 85,
@@ -351,77 +439,113 @@ export function ProgressTab({ data, onNotify }: ProgressTabProps) {
 
             <div className="divide-y divide-border-muted">
               {exercises.map((ex) => {
-                const snap = snapshotsByExerciseId.get(ex.id);
-                const deltas = deltaByExerciseId.get(ex.id);
+                const summary = variantSummaryByExerciseId.get(ex.id);
+                const variant = summary?.variant ?? null;
+                const exTagId = summary?.selectedTagId ?? null;
+                const nonStaticTags = getNonStaticExerciseTags(ex);
                 const selected = activeExercise?.id === ex.id;
                 const isUni = ex.laterality === 'unilateral';
-                const asym = snap?.asymmetryPercent ?? null;
+                const asym = variant?.asymmetryPercent ?? null;
                 const asymHigh = asym !== null && Math.abs(asym) >= 8;
 
-                const dBoth = formatDeltaBadge(deltas?.both ?? null);
-                const dR = formatDeltaBadge(deltas?.right ?? null);
-                const dL = formatDeltaBadge(deltas?.left ?? null);
+                const dBoth = formatDeltaBadge(summary?.bothDelta ?? null);
+                const dR = formatDeltaBadge(summary?.rightDelta ?? null);
+                const dL = formatDeltaBadge(summary?.leftDelta ?? null);
 
                 return (
-                  <button
+                  <div
                     key={ex.id}
-                    type="button"
-                    onClick={() => setSelectedExerciseId(ex.id)}
-                    className={`flex min-h-[54px] w-full items-center justify-between gap-2 px-3.5 py-2 text-left transition-colors ${
+                    className={`transition-colors ${
                       selected ? 'bg-sky-500/10' : 'hover:bg-surface-hover'
                     }`}
                   >
-                    <div className="min-w-0 flex-1">
-                      <div
-                        className={`truncate text-sm font-medium ${
-                          selected ? 'text-sky-400' : 'text-text-primary'
-                        }`}
-                      >
-                        {ex.name}
-                      </div>
-                      {isUni && asym !== null && (
-                        <span
-                          className={`mt-0.5 inline-block font-mono text-[11px] ${
-                            asymHigh ? 'text-amber-400' : 'text-text-faint'
+                    <button
+                      type="button"
+                      onClick={() => setSelectedExerciseId(ex.id)}
+                      className="flex min-h-[54px] w-full items-center justify-between gap-2 px-3.5 py-2 text-left"
+                    >
+                      <div className="min-w-0 flex-1">
+                        <div
+                          className={`truncate text-sm font-medium ${
+                            selected ? 'text-sky-400' : 'text-text-primary'
                           }`}
                         >
-                          Асимметрия:{' '}
-                          {asym > 0
-                            ? `П +${asym}%`
-                            : asym < 0
-                              ? `Л +${Math.abs(asym)}%`
-                              : '0%'}
-                        </span>
-                      )}
-                    </div>
-
-                    {!isUni ? (
-                      <div className="shrink-0 text-right font-mono">
-                        <div className="text-sm font-semibold text-text-primary">
-                          {snap?.both?.current ?? '—'}
+                          {ex.name}
                         </div>
-                        <div className={`text-[11px] ${dBoth.cls}`}>
-                          {dBoth.text}
-                          {deltas?.both?.deltaKg != null ? ' кг' : ''}
-                        </div>
+                        {isUni && asym !== null && (
+                          <span
+                            className={`mt-0.5 inline-block font-mono text-[11px] ${
+                              asymHigh ? 'text-amber-400' : 'text-text-faint'
+                            }`}
+                          >
+                            Асимметрия:{' '}
+                            {asym > 0
+                              ? `П +${asym}%`
+                              : asym < 0
+                                ? `Л +${Math.abs(asym)}%`
+                                : '0%'}
+                          </span>
+                        )}
                       </div>
-                    ) : (
-                      <div className="flex shrink-0 items-center gap-3 text-right font-mono">
-                        <div>
-                          <div className="text-xs font-semibold text-sky-400">
-                            П {snap?.right?.current ?? '—'}
+
+                      {!isUni ? (
+                        <div className="shrink-0 text-right font-mono">
+                          <div className="text-sm font-semibold text-text-primary">
+                            {variant?.both?.current ?? '—'}
                           </div>
-                          <div className={`text-[10px] ${dR.cls}`}>{dR.text}</div>
-                        </div>
-                        <div>
-                          <div className="text-xs font-semibold text-emerald-400">
-                            Л {snap?.left?.current ?? '—'}
+                          <div className={`text-[11px] ${dBoth.cls}`}>
+                            {dBoth.text}
+                            {summary?.bothDelta?.deltaKg != null ? ' кг' : ''}
                           </div>
-                          <div className={`text-[10px] ${dL.cls}`}>{dL.text}</div>
                         </div>
+                      ) : (
+                        <div className="flex shrink-0 items-center gap-3 text-right font-mono">
+                          <div>
+                            <div className="text-xs font-semibold text-sky-400">
+                              П {variant?.right?.current ?? '—'}
+                            </div>
+                            <div className={`text-[10px] ${dR.cls}`}>{dR.text}</div>
+                          </div>
+                          <div>
+                            <div className="text-xs font-semibold text-emerald-400">
+                              Л {variant?.left?.current ?? '—'}
+                            </div>
+                            <div className={`text-[10px] ${dL.cls}`}>{dL.text}</div>
+                          </div>
+                        </div>
+                      )}
+                    </button>
+
+                    {nonStaticTags.length > 0 && (
+                      <div className="flex flex-wrap items-center gap-1 px-3.5 pb-2.5">
+                        <button
+                          type="button"
+                          onClick={() => handleSelectVariant(ex.id, null)}
+                          className={`min-h-[30px] rounded-lg border px-2 text-[11px] font-medium transition-colors ${
+                            exTagId === null
+                              ? 'border-sky-500/50 bg-sky-500/15 text-sky-400'
+                              : 'border-border-muted bg-bg-elevated text-text-muted hover:text-text-primary'
+                          }`}
+                        >
+                          Основной
+                        </button>
+                        {nonStaticTags.map((tag) => (
+                          <button
+                            key={tag.id}
+                            type="button"
+                            onClick={() => handleSelectVariant(ex.id, tag.id)}
+                            className={`min-h-[30px] rounded-lg border px-2 text-[11px] font-medium transition-colors ${
+                              exTagId === tag.id
+                                ? 'border-amber-500/50 bg-amber-500/15 text-amber-400'
+                                : 'border-border-muted bg-bg-elevated text-text-muted hover:text-text-primary'
+                            }`}
+                          >
+                            {tag.name}
+                          </button>
+                        ))}
                       </div>
                     )}
-                  </button>
+                  </div>
                 );
               })}
             </div>
@@ -437,7 +561,9 @@ export function ProgressTab({ data, onNotify }: ProgressTabProps) {
                     <p className="truncate text-sm font-semibold text-text-primary">
                       {activeExercise.name}
                     </p>
-                    <p className="text-[11px] text-text-muted">Динамика 1ПМ (кг)</p>
+                    <p className="text-[11px] text-text-muted">
+                      Динамика 1ПМ{activeTag ? ` · ${activeTag.name}` : ''} (кг)
+                    </p>
                   </div>
 
                   <div className="flex shrink-0 rounded-lg border border-border-muted bg-bg-elevated p-0.5">
@@ -457,6 +583,36 @@ export function ProgressTab({ data, onNotify }: ProgressTabProps) {
                     ))}
                   </div>
                 </div>
+
+                {activeNonStaticTags.length > 0 && (
+                  <div className="mb-3 flex flex-wrap items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => handleSelectVariant(activeExercise.id, null)}
+                      className={`min-h-[34px] rounded-xl border px-2.5 text-xs font-medium transition-colors ${
+                        activeTagId === null
+                          ? 'border-sky-500/50 bg-sky-500/15 text-sky-400'
+                          : 'border-border-subtle bg-bg-elevated text-text-muted hover:text-text-primary'
+                      }`}
+                    >
+                      Основной
+                    </button>
+                    {activeNonStaticTags.map((tag) => (
+                      <button
+                        key={tag.id}
+                        type="button"
+                        onClick={() => handleSelectVariant(activeExercise.id, tag.id)}
+                        className={`min-h-[34px] rounded-xl border px-2.5 text-xs font-medium transition-colors ${
+                          activeTagId === tag.id
+                            ? 'border-amber-500/50 bg-amber-500/15 text-amber-400'
+                            : 'border-border-subtle bg-bg-elevated text-text-muted hover:text-text-primary'
+                        }`}
+                      >
+                        {tag.name}
+                      </button>
+                    ))}
+                  </div>
+                )}
 
                 {e1rmChartData.length === 0 ? (
                   <div className="flex h-40 items-center justify-center rounded-xl border border-dashed border-border-subtle px-4 text-center text-xs text-text-faint md:h-52">
@@ -636,58 +792,72 @@ export function ProgressTab({ data, onNotify }: ProgressTabProps) {
             </div>
           ) : (
             <div className="grid grid-cols-1 gap-2.5 md:grid-cols-2 lg:gap-3">
-              {evaluatedGoals.map((item) => (
-                <button
-                  key={item.goal.id}
-                  type="button"
-                  onClick={() => {
-                    setEditingGoal(item.goal);
-                    setGoalSheetOpen(true);
-                  }}
-                  className="w-full rounded-2xl border border-border-subtle bg-surface p-3.5 text-left hover:bg-surface-hover active:scale-[0.99]"
-                >
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="flex min-w-0 items-center gap-2">
-                      {item.isAchieved ? (
-                        <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-400" />
-                      ) : (
-                        <Target className="h-4 w-4 shrink-0 text-sky-400" />
-                      )}
-                      <span className="truncate text-sm font-semibold text-text-primary">
-                        {item.goal.title}
+              {evaluatedGoals.map((item) => {
+                const goalEx = item.goal.exerciseId
+                  ? exercisesById.get(item.goal.exerciseId)
+                  : null;
+                const goalTag =
+                  item.goal.tagId && goalEx
+                    ? getExerciseTags(goalEx).find((t) => t.id === item.goal.tagId) ?? null
+                    : null;
+                return (
+                  <button
+                    key={item.goal.id}
+                    type="button"
+                    onClick={() => {
+                      setEditingGoal(item.goal);
+                      setGoalSheetOpen(true);
+                    }}
+                    className="w-full rounded-2xl border border-border-subtle bg-surface p-3.5 text-left hover:bg-surface-hover active:scale-[0.99]"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex min-w-0 items-center gap-2">
+                        {item.isAchieved ? (
+                          <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-400" />
+                        ) : (
+                          <Target className="h-4 w-4 shrink-0 text-sky-400" />
+                        )}
+                        <span className="truncate text-sm font-semibold text-text-primary">
+                          {item.goal.title}
+                        </span>
+                        {goalTag && (
+                          <span className="shrink-0 rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-400">
+                            {goalTag.name}
+                          </span>
+                        )}
+                      </div>
+                      <span className="shrink-0 font-mono text-xs font-semibold text-text-primary">
+                        {item.progressPercent}%
                       </span>
                     </div>
-                    <span className="shrink-0 font-mono text-xs font-semibold text-text-primary">
-                      {item.progressPercent}%
-                    </span>
-                  </div>
 
-                  <div className="mt-2.5 h-2 w-full overflow-hidden rounded-full bg-surface-hover">
-                    <div
-                      className={`h-full rounded-full transition-all ${
-                        item.isAchieved ? 'bg-emerald-400' : 'bg-sky-400'
-                      }`}
-                      style={{ width: `${item.progressPercent}%` }}
-                    />
-                  </div>
+                    <div className="mt-2.5 h-2 w-full overflow-hidden rounded-full bg-surface-hover">
+                      <div
+                        className={`h-full rounded-full transition-all ${
+                          item.isAchieved ? 'bg-emerald-400' : 'bg-sky-400'
+                        }`}
+                        style={{ width: `${item.progressPercent}%` }}
+                      />
+                    </div>
 
-                  <div className="mt-2 flex items-center justify-between font-mono text-xs text-text-muted">
-                    <span>
-                      Сейчас:{' '}
-                      <strong className="text-text-secondary">
-                        {item.currentValue != null
-                          ? `${item.currentValue} ${item.goal.unit}`
-                          : '—'}
-                      </strong>
-                    </span>
-                    <span>
-                      {item.isAchieved
-                        ? 'Выполнено'
-                        : `Осталось ${item.remaining} ${item.goal.unit}`}
-                    </span>
-                  </div>
-                </button>
-              ))}
+                    <div className="mt-2 flex items-center justify-between font-mono text-xs text-text-muted">
+                      <span>
+                        Сейчас:{' '}
+                        <strong className="text-text-secondary">
+                          {item.currentValue != null
+                            ? `${item.currentValue} ${item.goal.unit}`
+                            : '—'}
+                        </strong>
+                      </span>
+                      <span>
+                        {item.isAchieved
+                          ? 'Выполнено'
+                          : `Осталось ${item.remaining} ${item.goal.unit}`}
+                      </span>
+                    </div>
+                  </button>
+                );
+              })}
             </div>
           )}
         </div>
@@ -714,8 +884,10 @@ export function ProgressTab({ data, onNotify }: ProgressTabProps) {
             <button
               type="button"
               onClick={() => {
-                setRetroDate(getTodayIsoDate());
+                const today = getTodayIsoDate();
+                setRetroDate(today);
                 setRetroDayId(programDays[0]?.id ?? '');
+                setRetroAttachToCycle(isDateInActiveWeek(today, activeCycle));
                 setRetroOpen(true);
               }}
               aria-label="Добавить прошлую тренировку"
@@ -803,7 +975,11 @@ export function ProgressTab({ data, onNotify }: ProgressTabProps) {
               type="date"
               required
               value={retroDate}
-              onChange={(e) => setRetroDate(e.target.value)}
+              onChange={(e) => {
+                const nextDate = e.target.value;
+                setRetroDate(nextDate);
+                setRetroAttachToCycle(isDateInActiveWeek(nextDate, activeCycle));
+              }}
               className="h-11 w-full rounded-xl border border-border-subtle bg-bg-input px-3 text-sm text-text-primary"
             />
           </div>
@@ -826,6 +1002,26 @@ export function ProgressTab({ data, onNotify }: ProgressTabProps) {
             </select>
           </div>
 
+          {activeCycle && activeCycle.weeks[activeCycle.activeWeekIndex] && (
+            <label className="flex min-h-[44px] cursor-pointer items-center justify-between gap-3 rounded-xl border border-border-muted bg-bg-elevated px-3 py-2 text-xs">
+              <div className="min-w-0">
+                <div className="font-medium text-text-primary">
+                  Привязать к текущей неделе цикла
+                </div>
+                <div className="text-[11px] text-text-muted">
+                  Цикл #{activeCycle.cycleNumber} · Н{activeCycle.activeWeekIndex + 1} (
+                  {activeCycle.weeks[activeCycle.activeWeekIndex].name})
+                </div>
+              </div>
+              <input
+                type="checkbox"
+                checked={retroAttachToCycle}
+                onChange={(e) => setRetroAttachToCycle(e.target.checked)}
+                className="h-4 w-4 shrink-0 accent-sky-400"
+              />
+            </label>
+          )}
+
           <button
             type="submit"
             className="min-h-[48px] w-full rounded-xl bg-btn-primary-bg text-sm font-semibold text-btn-primary-text"
@@ -841,11 +1037,12 @@ export function ProgressTab({ data, onNotify }: ProgressTabProps) {
         allExercises={exercises}
         globalRoundingStep={settings?.globalRoundingStep ?? 2.5}
         onClose={() => setInspectingWorkoutId(null)}
-        onUpdateSession={async (updated) => {
+        onPatchSession={async (id, updater) => {
           try {
-            await db.workouts.put(updated);
+            return await patchWorkoutSafely(id, updater);
           } catch {
             onNotify('Ошибка обновления', 'error');
+            return false;
           }
         }}
         onDeleteSession={async (id) => {

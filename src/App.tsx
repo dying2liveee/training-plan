@@ -1,6 +1,5 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useRef, useState } from 'react';
 import { AlertTriangle, RefreshCw, RotateCcw } from 'lucide-react';
-import { registerSW } from 'virtual:pwa-register';
 import { Toast, type ToastMessage } from './components/common/Toast';
 import { AppShell } from './components/layout/AppShell';
 import type { NavTab } from './components/layout/BottomNav';
@@ -9,29 +8,15 @@ import { ProgressTab } from './components/progress/ProgressTab';
 import { SettingsTab } from './components/settings/SettingsTab';
 import { WorkoutTab } from './components/workout/WorkoutTab';
 import { useAppData } from './hooks/useAppData';
+import { usePwaUpdate } from './hooks/usePwaUpdate';
 
 export function App() {
   const [activeTab, setActiveTab] = useState<NavTab>('workout');
   const [toast, setToast] = useState<ToastMessage | null>(null);
-  const [updateAvailable, setUpdateAvailable] = useState(false);
-  const updateSwRef = useRef<((reloadPage?: boolean) => Promise<void>) | null>(null);
   const toastTimerRef = useRef<number | null>(null);
 
   const data = useAppData();
-
-  useEffect(() => {
-    try {
-      const updateSW = registerSW({
-        immediate: false,
-        onNeedRefresh() {
-          setUpdateAvailable(true);
-        },
-      });
-      updateSwRef.current = updateSW;
-    } catch {
-      // Ignore in non-PWA / test environments
-    }
-  }, []);
+  const pwa = usePwaUpdate();
 
   const dismissToast = useCallback(() => {
     if (toastTimerRef.current !== null) {
@@ -66,6 +51,29 @@ export function App() {
     },
     [],
   );
+
+  const handleCheckAndUpdate = useCallback(async () => {
+    const outcome = await pwa.checkAndApplyUpdate();
+    if (outcome === 'offline') {
+      notify('Нет подключения к интернету', 'error');
+    } else if (outcome === 'applied') {
+      notify('Обновляем приложение...', 'success');
+    } else {
+      notify('Установлена актуальная версия', 'info', {
+        label: 'Сбросить кэш',
+        onClick: () => {
+          void pwa.forceHardRefresh();
+        },
+      });
+    }
+  }, [pwa, notify]);
+
+  const handleForceHardRefresh = useCallback(async () => {
+    const outcome = await pwa.forceHardRefresh();
+    if (outcome === 'offline') {
+      notify('Нет подключения к интернету', 'error');
+    }
+  }, [pwa, notify]);
 
   if (data.dbError) {
     return (
@@ -119,8 +127,13 @@ export function App() {
         activeTab={activeTab}
         onTabChange={setActiveTab}
         hasActiveWorkout={Boolean(data.activeWorkout)}
+        updateAvailable={pwa.updateAvailable}
+        checkingUpdate={pwa.checkingUpdate}
+        onRefreshApp={() => {
+          void handleCheckAndUpdate();
+        }}
       >
-        {updateAvailable && (
+        {pwa.updateAvailable && (
           <div className="mb-3 flex items-center justify-between gap-2 rounded-2xl border border-sky-500/40 bg-sky-500/10 px-3.5 py-2.5 text-xs">
             <span className="font-medium text-text-primary">
               Доступна новая версия приложения
@@ -128,7 +141,7 @@ export function App() {
             <button
               type="button"
               onClick={() => {
-                void updateSwRef.current?.(true);
+                void pwa.applyPendingUpdate();
               }}
               className="inline-flex min-h-[38px] shrink-0 items-center gap-1.5 rounded-xl bg-sky-500 px-3 text-xs font-semibold text-white active:scale-95"
             >
@@ -146,7 +159,16 @@ export function App() {
 
         {activeTab === 'progress' && <ProgressTab data={data} onNotify={notify} />}
 
-        {activeTab === 'settings' && <SettingsTab data={data} onNotify={notify} />}
+        {activeTab === 'settings' && (
+          <SettingsTab
+            data={data}
+            onNotify={notify}
+            updateAvailable={pwa.updateAvailable}
+            checkingUpdate={pwa.checkingUpdate}
+            onCheckAndUpdate={handleCheckAndUpdate}
+            onForceHardRefresh={handleForceHardRefresh}
+          />
+        )}
       </AppShell>
     </>
   );

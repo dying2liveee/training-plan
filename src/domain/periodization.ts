@@ -1,11 +1,12 @@
-import type {
-  AppSettings,
-  Exercise,
-  PeriodizationCycle,
-  PeriodizationWeek,
-  WeekPhase,
+import {
+  getNonStaticExerciseTags,
+  type AppSettings,
+  type Exercise,
+  type PeriodizationCycle,
+  type PeriodizationWeek,
+  type WeekPhase,
 } from '../types/domain';
-import type { Exercise1RMSnapshot } from './e1rm';
+import type { Exercise1RMSnapshot, Variant1RMSnapshot } from './e1rm';
 
 export const MIN_CYCLE_WEEKS = 2;
 export const MAX_CYCLE_WEEKS = 12;
@@ -43,14 +44,28 @@ export interface HandPrescription {
   bodyweightKg: number;
 }
 
-export interface ExercisePrescription {
+export interface VariantPrescription {
+  both: HandPrescription | null;
+  right: HandPrescription | null;
+  left: HandPrescription | null;
+}
+
+export interface ExercisePrescription extends VariantPrescription {
   exerciseId: string;
   laterality: Exercise['laterality'];
   week: EffectiveWeekConfig;
   weekIndex: number;
-  both: HandPrescription | null;
-  right: HandPrescription | null;
-  left: HandPrescription | null;
+  /** Working weight prescriptions per non-static custom ExerciseTag.id */
+  byTagId: Record<string, VariantPrescription>;
+}
+
+export function getVariantPrescription(
+  prescription: ExercisePrescription | null | undefined,
+  tagId?: string | null,
+): VariantPrescription | null {
+  if (!prescription) return null;
+  if (!tagId) return prescription;
+  return prescription.byTagId[tagId] ?? null;
 }
 
 function clamp(value: number, min: number, max: number): number {
@@ -399,9 +414,58 @@ export function calculateHandPrescription(params: {
   };
 }
 
+function calculateVariantPrescription(
+  exercise: Exercise,
+  variant: Variant1RMSnapshot | null | undefined,
+  week: EffectiveWeekConfig,
+  roundingStep: number,
+  bodyweightKg: number,
+): VariantPrescription {
+  if (exercise.laterality === 'bilateral') {
+    return {
+      both: calculateHandPrescription({
+        current1RM: variant?.both?.current ?? null,
+        source1RM: variant?.both?.source ?? 'none',
+        isStale1RM: variant?.both?.isStale ?? false,
+        daysSinceLastValid: variant?.both?.daysSinceLastValid ?? null,
+        week,
+        roundingStep,
+        includeBodyweight: exercise.includeBodyweight,
+        bodyweightKg,
+      }),
+      right: null,
+      left: null,
+    };
+  }
+
+  return {
+    both: null,
+    right: calculateHandPrescription({
+      current1RM: variant?.right?.current ?? null,
+      source1RM: variant?.right?.source ?? 'none',
+      isStale1RM: variant?.right?.isStale ?? false,
+      daysSinceLastValid: variant?.right?.daysSinceLastValid ?? null,
+      week,
+      roundingStep,
+      includeBodyweight: exercise.includeBodyweight,
+      bodyweightKg,
+    }),
+    left: calculateHandPrescription({
+      current1RM: variant?.left?.current ?? null,
+      source1RM: variant?.left?.source ?? 'none',
+      isStale1RM: variant?.left?.isStale ?? false,
+      daysSinceLastValid: variant?.left?.daysSinceLastValid ?? null,
+      week,
+      roundingStep,
+      includeBodyweight: exercise.includeBodyweight,
+      bodyweightKg,
+    }),
+  };
+}
+
 /**
  * Calculates reactive working weight prescriptions for an exercise
- * (separately for Right and Left hands when unilateral).
+ * (separately for Right and Left hands when unilateral, and independently for each non-static custom tag).
  */
 export function calculateExercisePrescription(
   exercise: Exercise,
@@ -417,53 +481,32 @@ export function calculateExercisePrescription(
       ? exercise.customRoundingStep
       : settings.globalRoundingStep;
 
-  if (exercise.laterality === 'bilateral') {
-    return {
-      exerciseId: exercise.id,
-      laterality: 'bilateral',
+  const base = calculateVariantPrescription(
+    exercise,
+    snapshot,
+    week,
+    roundingStep,
+    settings.bodyweightKg,
+  );
+
+  const byTagId: Record<string, VariantPrescription> = {};
+  for (const tag of getNonStaticExerciseTags(exercise)) {
+    byTagId[tag.id] = calculateVariantPrescription(
+      exercise,
+      snapshot.byTagId?.[tag.id],
       week,
-      weekIndex: clampedIndex,
-      both: calculateHandPrescription({
-        current1RM: snapshot.both?.current ?? null,
-        source1RM: snapshot.both?.source ?? 'none',
-        isStale1RM: snapshot.both?.isStale ?? false,
-        daysSinceLastValid: snapshot.both?.daysSinceLastValid ?? null,
-        week,
-        roundingStep,
-        includeBodyweight: exercise.includeBodyweight,
-        bodyweightKg: settings.bodyweightKg,
-      }),
-      right: null,
-      left: null,
-    };
+      roundingStep,
+      settings.bodyweightKg,
+    );
   }
 
   return {
     exerciseId: exercise.id,
-    laterality: 'unilateral',
+    laterality: exercise.laterality,
     week,
     weekIndex: clampedIndex,
-    both: null,
-    right: calculateHandPrescription({
-      current1RM: snapshot.right?.current ?? null,
-      source1RM: snapshot.right?.source ?? 'none',
-      isStale1RM: snapshot.right?.isStale ?? false,
-      daysSinceLastValid: snapshot.right?.daysSinceLastValid ?? null,
-      week,
-      roundingStep,
-      includeBodyweight: exercise.includeBodyweight,
-      bodyweightKg: settings.bodyweightKg,
-    }),
-    left: calculateHandPrescription({
-      current1RM: snapshot.left?.current ?? null,
-      source1RM: snapshot.left?.source ?? 'none',
-      isStale1RM: snapshot.left?.isStale ?? false,
-      daysSinceLastValid: snapshot.left?.daysSinceLastValid ?? null,
-      week,
-      roundingStep,
-      includeBodyweight: exercise.includeBodyweight,
-      bodyweightKg: settings.bodyweightKg,
-    }),
+    ...base,
+    byTagId,
   };
 }
 

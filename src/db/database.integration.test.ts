@@ -2,15 +2,21 @@ import 'fake-indexeddb/auto';
 import { beforeEach, describe, expect, it } from 'vitest';
 import { buildWorkoutsCsv } from './backup';
 import {
+  buildBodyweightUpdatePatch,
+  cleanupDeletedExerciseTags,
   convertExerciseHistoryLaterality,
   db,
   deleteExerciseSafely,
+  patchWorkoutSafely,
+  syncGoalsForExerciseLaterality,
 } from './database';
 import {
   clearDemoRecordsOnly,
+  clearWorkoutHistoryOnly,
   ensureDatabaseSeeded,
   resetToDemoData,
 } from './seed';
+import { getExercise1RMSnapshot } from '../domain/e1rm';
 
 describe('IndexedDB integration scenarios', () => {
   beforeEach(async () => {
@@ -129,5 +135,208 @@ describe('IndexedDB integration scenarios', () => {
     // Verify demo workout note "Втягивающая неделя цикла" appears only ONCE (not repeated on all 10 set rows)
     const noteMatches = lines.filter((l) => l.includes('Втягивающая неделя цикла'));
     expect(noteMatches).toHaveLength(1);
+  });
+
+  it('clearWorkoutHistoryOnly deletes workouts while preserving user exercises, days, cycles, goals, and settings', async () => {
+    await resetToDemoData();
+    await db.exercises.add({
+      id: 'ex-custom',
+      name: 'Моё упражнение',
+      laterality: 'bilateral',
+      category: 'База',
+      includeBodyweight: false,
+      customRoundingStep: 1,
+      manualStart1RM: 50,
+      manualStart1RMRight: null,
+      manualStart1RMLeft: null,
+      tags: [],
+      createdAt: Date.now(),
+    });
+    const settings = await db.settings.get('singleton');
+    await db.settings.put({ ...settings!, bodyweightKg: 92, theme: 'light' });
+
+    const removed = await clearWorkoutHistoryOnly();
+    expect(removed).toBeGreaterThan(0);
+
+    expect(await db.workouts.count()).toBe(0);
+    expect(await db.exercises.get('ex-custom')).toBeDefined();
+    expect((await db.settings.get('singleton'))?.bodyweightKg).toBe(92);
+    expect((await db.settings.get('singleton'))?.theme).toBe('light');
+    expect(await db.programDays.count()).toBeGreaterThan(0);
+    expect(await db.cycles.count()).toBeGreaterThan(0);
+    expect(await db.goals.count()).toBeGreaterThan(0);
+  });
+
+  it('patchWorkoutSafely never resurrects deleted workouts and keeps concurrent patches isolated', async () => {
+    await resetToDemoData();
+    const target = (await db.workouts.toArray())[0];
+
+    // Concurrent note update and set addition do not overwrite each other
+    const [noteOk, setOk] = await Promise.all([
+      patchWorkoutSafely(target.id, () => ({ notes: 'Обновлённая заметка' })),
+      patchWorkoutSafely(target.id, (current) => ({
+        sets: [
+          ...current.sets,
+          {
+            id: 'set-concurrent',
+            exerciseId: 'ex-bench',
+            hand: 'both',
+            weight: 80,
+            reps: 5,
+            rir: 1,
+            isWarmup: false,
+            tagId: null,
+            tagNameSnapshot: null,
+            isStatic: false,
+            loggedAt: Date.now(),
+          },
+        ],
+      })),
+    ]);
+    expect(noteOk).toBe(true);
+    expect(setOk).toBe(true);
+
+    const updated = await db.workouts.get(target.id);
+    expect(updated?.notes).toBe('Обновлённая заметка');
+    expect(updated?.sets.some((s) => s.id === 'set-concurrent')).toBe(true);
+
+    // Deleting the workout prevents late patches from resurrecting it
+    await db.workouts.delete(target.id);
+    const afterDeleteOk = await patchWorkoutSafely(target.id, () => ({
+      notes: 'Не должно воскреснуть',
+    }));
+    expect(afterDeleteOk).toBe(false);
+    expect(await db.workouts.get(target.id)).toBeUndefined();
+  });
+
+  it('buildBodyweightUpdatePatch syncs bodyweightKg onto bodyweight-inclusive sets and recalculates 1RM', async () => {
+    await resetToDemoData();
+    const exercises = await db.exercises.toArray();
+    const exercisesById = new Map(exercises.map((e) => [e.id, e]));
+    const pullup = exercisesById.get('ex-pullup')!;
+    const workout = (await db.workouts.get('demo-w3-d2'))!;
+
+    const beforeSnap = getExercise1RMSnapshot(pullup, [workout], workout.bodyweightKg, {
+      referenceDateIso: workout.date,
+    });
+
+    await patchWorkoutSafely(workout.id, (current) =>
+      buildBodyweightUpdatePatch(current, 95, exercisesById),
+    );
+    const updatedWorkout = (await db.workouts.get(workout.id))!;
+
+    expect(updatedWorkout.bodyweightKg).toBe(95);
+    const pullupSets = updatedWorkout.sets.filter((s) => s.exerciseId === 'ex-pullup');
+    const otherSets = updatedWorkout.sets.filter((s) => s.exerciseId !== 'ex-pullup');
+    expect(pullupSets.every((s) => s.bodyweightKg === 95)).toBe(true);
+    expect(otherSets.every((s) => s.bodyweightKg === undefined)).toBe(true);
+
+    const afterSnap = getExercise1RMSnapshot(pullup, [updatedWorkout], 95, {
+      referenceDateIso: updatedWorkout.date,
+    });
+    expect(afterSnap.both!.current!).toBeGreaterThan(beforeSnap.both!.current!);
+  });
+
+  it('cleanupDeletedExerciseTags snapshots tag names on history and converts linked goals to manual', async () => {
+    await resetToDemoData();
+    const wrist = (await db.exercises.get('ex-wrist-curl'))!;
+    const strapTag = wrist.tags[0];
+    expect(strapTag.id).toBe('tag-wrist-strap');
+
+    await db.goals.add({
+      id: 'goal-wrist-strap',
+      title: 'Кисть с лямкой — 60 кг',
+      exerciseId: wrist.id,
+      tagId: strapTag.id,
+      hand: 'right',
+      startValue: 45,
+      targetValue: 60,
+      metricMode: 'e1rm',
+      unit: 'кг',
+      createdAt: Date.now(),
+    });
+
+    await cleanupDeletedExerciseTags(wrist.id, [strapTag]);
+
+    const updatedGoal = await db.goals.get('goal-wrist-strap');
+    expect(updatedGoal?.exerciseId).toBeNull();
+    expect(updatedGoal?.tagId).toBeNull();
+    expect(updatedGoal?.metricMode).toBe('manual');
+
+    const csv = await buildWorkoutsCsv(';');
+    expect(csv).toContain('Лямка');
+  });
+
+  it('deleteExerciseSafely strips deleted exercise from completed workouts that have 0 sets for it', async () => {
+    await ensureDatabaseSeeded();
+    await db.workouts.add({
+      id: 'wk-completed-zero',
+      date: '2026-11-22',
+      startedAt: 1000,
+      finishedAt: 2000,
+      programDayId: 'day-1',
+      programDayName: 'День 1',
+      exerciseIds: ['ex-bench', 'ex-pronation'],
+      sets: [
+        {
+          id: 's-pron',
+          exerciseId: 'ex-pronation',
+          exerciseNameSnapshot: 'Пронация с ремнём',
+          hand: 'right',
+          weight: 35,
+          reps: 8,
+          rir: 2,
+          isWarmup: false,
+          tagId: null,
+          tagNameSnapshot: null,
+          isStatic: false,
+          loggedAt: 1500,
+        },
+      ],
+      cycleId: 'cycle-default-3plus1',
+      cycleNumber: 1,
+      weekIndex: 0,
+      weekName: 'Нагрузка',
+      weekPhase: 'load',
+      bodyweightKg: 85,
+      notes: '',
+    });
+
+    await deleteExerciseSafely('ex-bench');
+    const updated = await db.workouts.get('wk-completed-zero');
+    expect(updated?.exerciseIds).toEqual(['ex-pronation']);
+  });
+
+  it('syncGoalsForExerciseLaterality updates goal hands with 0 sets and converts asymmetry goals to manual on bilateral switch', async () => {
+    await ensureDatabaseSeeded();
+
+    // Starter template has 0 workouts; goal-bench-100 (hand='both') and goal-pronation-50 (hand='right')
+    await db.goals.add({
+      id: 'goal-pron-asym',
+      title: 'Асимметрия пронации <= 5%',
+      exerciseId: 'ex-pronation',
+      tagId: null,
+      hand: 'both',
+      startValue: 15,
+      targetValue: 5,
+      metricMode: 'asymmetry',
+      unit: '%',
+      createdAt: Date.now(),
+    });
+
+    // Switch unilateral -> bilateral with 0 historical sets
+    await syncGoalsForExerciseLaterality('ex-pronation', 'bilateral');
+    const pronGoal = await db.goals.get('goal-pronation-50');
+    const asymGoal = await db.goals.get('goal-pron-asym');
+    expect(pronGoal?.hand).toBe('both');
+    expect(pronGoal?.metricMode).toBe('e1rm');
+    expect(asymGoal?.exerciseId).toBeNull();
+    expect(asymGoal?.metricMode).toBe('manual');
+    expect(asymGoal?.unit).toBe('%');
+
+    // Switch bilateral -> unilateral with 0 historical sets
+    await syncGoalsForExerciseLaterality('ex-bench', 'unilateral');
+    const benchGoal = await db.goals.get('goal-bench-100');
+    expect(benchGoal?.hand).toBe('right');
   });
 });

@@ -1,5 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import {
+  ArrowDown,
+  ArrowUp,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
@@ -10,20 +12,32 @@ import {
   Sparkles,
   Trash2,
 } from 'lucide-react';
-import { createId, db } from '../../db/database';
+import {
+  buildBodyweightUpdatePatch,
+  createId,
+  db,
+  patchWorkoutSafely,
+} from '../../db/database';
 import { clearDemoRecordsOnly, resetToDemoData } from '../../db/seed';
 import {
+  countExerciseWorkingSets,
   countSessionWorkingSets,
   formatRuDate,
   getTodayIsoDate,
 } from '../../domain/analytics';
+import {
+  calculateExercisePrescription,
+  formatWeight,
+  type ExercisePrescription,
+} from '../../domain/periodization';
 import type { AppDataState } from '../../hooks/useAppData';
 import { useDebouncedCallback } from '../../hooks/useDebouncedCallback';
-import type {
-  HandScope,
-  ProgramDay,
-  WorkoutSession,
-  WorkoutSet,
+import {
+  formatRir,
+  type HandScope,
+  type ProgramDay,
+  type WorkoutSession,
+  type WorkoutSet,
 } from '../../types/domain';
 import { BottomSheet } from '../common/BottomSheet';
 import { ConfirmSheet } from '../common/ConfirmSheet';
@@ -54,6 +68,10 @@ export function WorkoutTab({ data, onNotify }: WorkoutTabProps) {
   const [addExerciseOpen, setAddExerciseOpen] = useState(false);
   const [inspectingWorkoutId, setInspectingWorkoutId] = useState<string | null>(null);
   const [confirmCancel, setConfirmCancel] = useState(false);
+  const [confirmLoadDemo, setConfirmLoadDemo] = useState(false);
+  const [confirmRemoveDeletedExId, setConfirmRemoveDeletedExId] = useState<string | null>(
+    null,
+  );
   const [showSessionMeta, setShowSessionMeta] = useState(false);
 
   const {
@@ -66,6 +84,7 @@ export function WorkoutTab({ data, onNotify }: WorkoutTabProps) {
     completedWorkouts,
     settings,
     hasDemoRecords,
+    snapshotsByExerciseId,
     prescriptionsByExerciseId,
   } = data;
 
@@ -77,9 +96,9 @@ export function WorkoutTab({ data, onNotify }: WorkoutTabProps) {
   }, [activeWorkout?.id]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const debouncedSaveNotes = useDebouncedCallback(
-    async (workout: WorkoutSession, nextNotes: string) => {
+    async (workoutId: string, nextNotes: string) => {
       try {
-        await db.workouts.put({ ...workout, notes: nextNotes });
+        await patchWorkoutSafely(workoutId, () => ({ notes: nextNotes }));
       } catch {
         onNotify('Ошибка сохранения заметки', 'error');
       }
@@ -102,10 +121,63 @@ export function WorkoutTab({ data, onNotify }: WorkoutTabProps) {
     [completedWorkouts],
   );
 
-  const safePutWorkout = async (next: WorkoutSession): Promise<boolean> => {
+  // Recalculate working-weight prescriptions against the active session's bodyweightKg
+  // whenever the user overrides bodyweight for today's workout.
+  const activePrescriptionsByExerciseId = useMemo(() => {
+    if (
+      !activeWorkout ||
+      !activeCycle ||
+      !settings ||
+      activeWorkout.bodyweightKg === settings.bodyweightKg
+    ) {
+      return prescriptionsByExerciseId;
+    }
+    const map = new Map<string, ExercisePrescription>();
+    const sessionSettings = {
+      globalRoundingStep: settings.globalRoundingStep,
+      bodyweightKg: activeWorkout.bodyweightKg,
+    };
+    for (const exId of activeWorkout.exerciseIds) {
+      const ex = exercisesById.get(exId);
+      const snap = snapshotsByExerciseId.get(exId);
+      if (!ex || !snap) continue;
+      map.set(
+        exId,
+        calculateExercisePrescription(ex, snap, activeCycle, sessionSettings),
+      );
+    }
+    return map;
+  }, [
+    activeWorkout,
+    activeCycle,
+    settings,
+    prescriptionsByExerciseId,
+    exercisesById,
+    snapshotsByExerciseId,
+  ]);
+
+  // Keep only catalog exercises and deleted exercises that already have logged sets in this session
+  const activeExerciseIds = useMemo(() => {
+    if (!activeWorkout) return [];
+    const setExIds = new Set(activeWorkout.sets.map((s) => s.exerciseId));
+    const seen = new Set<string>();
+    for (const id of activeWorkout.exerciseIds) {
+      if (exercisesById.has(id) || setExIds.has(id)) {
+        seen.add(id);
+      }
+    }
+    for (const s of activeWorkout.sets) {
+      seen.add(s.exerciseId);
+    }
+    return Array.from(seen);
+  }, [activeWorkout, exercisesById]);
+
+  const safePatchWorkout = async (
+    workoutId: string,
+    updater: (current: WorkoutSession) => Partial<WorkoutSession> | null,
+  ): Promise<boolean> => {
     try {
-      await db.workouts.put(next);
-      return true;
+      return await patchWorkoutSafely(workoutId, updater);
     } catch {
       onNotify('Не удалось сохранить в БД', 'error');
       return false;
@@ -152,53 +224,75 @@ export function WorkoutTab({ data, onNotify }: WorkoutTabProps) {
         ? [hand, hand === 'right' ? 'left' : 'right']
         : [hand];
 
-    const newSets: WorkoutSet[] = handsToLog.map((targetHand, idx) => ({
-      id: createId('set'),
-      exerciseId,
-      exerciseNameSnapshot: ex?.name,
-      hand: targetHand,
-      weight: draft.weight,
-      reps: draft.reps,
-      rir: draft.rir,
-      tags: { ...draft.tags },
-      bodyweightKg: ex?.includeBodyweight ? activeWorkout.bodyweightKg : undefined,
-      loggedAt: now + idx,
-    }));
-
-    await safePutWorkout({
-      ...activeWorkout,
-      notes: sessionNotesDraft,
-      sets: [...activeWorkout.sets, ...newSets],
+    await safePatchWorkout(activeWorkout.id, (current) => {
+      const newSets: WorkoutSet[] = handsToLog.map((targetHand, idx) => ({
+        id: createId('set'),
+        exerciseId,
+        exerciseNameSnapshot: ex?.name,
+        hand: targetHand,
+        weight: draft.weight,
+        reps: draft.reps,
+        rir: draft.rir,
+        isWarmup: draft.isWarmup,
+        tagId: draft.tagId,
+        tagNameSnapshot: draft.tagNameSnapshot,
+        isStatic: draft.isStatic,
+        bodyweightKg: ex?.includeBodyweight ? current.bodyweightKg : undefined,
+        loggedAt: now + idx,
+      }));
+      return { sets: [...current.sets, ...newSets] };
     });
   };
 
   const handleUpdateSet = async (setId: string, draft: SetDraft) => {
     if (!activeWorkout) return;
-    const nextSets = activeWorkout.sets.map((s) =>
-      s.id === setId
-        ? {
-            ...s,
-            weight: draft.weight,
-            reps: draft.reps,
-            rir: draft.rir,
-            tags: draft.tags,
-          }
-        : s,
-    );
-    if (await safePutWorkout({ ...activeWorkout, sets: nextSets })) {
+    const ok = await safePatchWorkout(activeWorkout.id, (current) => ({
+      sets: current.sets.map((s) =>
+        s.id === setId
+          ? {
+              ...s,
+              weight: draft.weight,
+              reps: draft.reps,
+              rir: draft.rir,
+              isWarmup: draft.isWarmup,
+              tagId: draft.tagId,
+              tagNameSnapshot: draft.tagNameSnapshot,
+              isStatic: draft.isStatic,
+            }
+          : s,
+      ),
+    }));
+    if (ok) {
       onNotify('Подход обновлён', 'success');
     }
   };
 
   const handleDeleteSet = async (setId: string) => {
     if (!activeWorkout) return;
-    const previousWorkout = activeWorkout;
-    const nextSets = activeWorkout.sets.filter((s) => s.id !== setId);
-    if (await safePutWorkout({ ...activeWorkout, sets: nextSets })) {
+    const workoutId = activeWorkout.id;
+    const removed: { set: WorkoutSet | null; index: number } = {
+      set: null,
+      index: -1,
+    };
+    const ok = await safePatchWorkout(workoutId, (current) => {
+      const idx = current.sets.findIndex((s) => s.id === setId);
+      if (idx === -1) return null;
+      removed.index = idx;
+      removed.set = current.sets[idx];
+      return { sets: current.sets.filter((s) => s.id !== setId) };
+    });
+    const setToRestore = removed.set;
+    if (ok && setToRestore) {
+      const restoreIdx = removed.index;
       onNotify('Подход удалён', 'info', {
         label: 'Отменить',
         onClick: () => {
-          void safePutWorkout(previousWorkout);
+          void safePatchWorkout(workoutId, (current) => {
+            if (current.sets.some((s) => s.id === setToRestore.id)) return null;
+            const nextSets = [...current.sets];
+            nextSets.splice(Math.min(restoreIdx, nextSets.length), 0, setToRestore);
+            return { sets: nextSets };
+          });
         },
       });
     }
@@ -206,37 +300,76 @@ export function WorkoutTab({ data, onNotify }: WorkoutTabProps) {
 
   const handleAddExerciseToActive = async (exerciseId: string) => {
     if (!activeWorkout) return;
-    if (!activeWorkout.exerciseIds.includes(exerciseId)) {
-      await safePutWorkout({
-        ...activeWorkout,
-        exerciseIds: [...activeWorkout.exerciseIds, exerciseId],
-      });
-    }
+    await safePatchWorkout(activeWorkout.id, (current) =>
+      current.exerciseIds.includes(exerciseId)
+        ? null
+        : { exerciseIds: [...current.exerciseIds, exerciseId] },
+    );
     setAddExerciseOpen(false);
   };
 
   const handleMoveExerciseInActive = async (fromIdx: number, toIdx: number) => {
     if (!activeWorkout) return;
-    if (toIdx < 0 || toIdx >= activeWorkout.exerciseIds.length) return;
-    const nextIds = [...activeWorkout.exerciseIds];
-    const [moved] = nextIds.splice(fromIdx, 1);
-    nextIds.splice(toIdx, 0, moved);
-    await safePutWorkout({ ...activeWorkout, exerciseIds: nextIds });
+    await safePatchWorkout(activeWorkout.id, (current) => {
+      const setExIds = new Set(current.sets.map((s) => s.exerciseId));
+      const seen = new Set<string>();
+      for (const id of current.exerciseIds) {
+        if (exercisesById.has(id) || setExIds.has(id)) {
+          seen.add(id);
+        }
+      }
+      for (const s of current.sets) {
+        seen.add(s.exerciseId);
+      }
+      const nextIds = Array.from(seen);
+      if (
+        fromIdx < 0 ||
+        toIdx < 0 ||
+        fromIdx >= nextIds.length ||
+        toIdx >= nextIds.length
+      ) {
+        return null;
+      }
+      const [moved] = nextIds.splice(fromIdx, 1);
+      nextIds.splice(toIdx, 0, moved);
+      return { exerciseIds: nextIds };
+    });
   };
 
   const handleRemoveExerciseFromActive = async (exerciseId: string) => {
     if (!activeWorkout) return;
-    const previousWorkout = activeWorkout;
-    const ok = await safePutWorkout({
-      ...activeWorkout,
-      exerciseIds: activeWorkout.exerciseIds.filter((id) => id !== exerciseId),
-      sets: activeWorkout.sets.filter((s) => s.exerciseId !== exerciseId),
+    const workoutId = activeWorkout.id;
+    let removedIdx = -1;
+    let removedSets: WorkoutSet[] = [];
+    const ok = await safePatchWorkout(workoutId, (current) => {
+      removedIdx = current.exerciseIds.indexOf(exerciseId);
+      removedSets = current.sets.filter((s) => s.exerciseId === exerciseId);
+      if (removedIdx === -1 && removedSets.length === 0) return null;
+      return {
+        exerciseIds: current.exerciseIds.filter((id) => id !== exerciseId),
+        sets: current.sets.filter((s) => s.exerciseId !== exerciseId),
+      };
     });
     if (ok) {
+      const setsToRestore = removedSets;
+      const restoreIdx = removedIdx;
       onNotify('Упражнение убрано', 'info', {
         label: 'Отменить',
         onClick: () => {
-          void safePutWorkout(previousWorkout);
+          void safePatchWorkout(workoutId, (current) => {
+            const nextIds = [...current.exerciseIds];
+            if (!nextIds.includes(exerciseId)) {
+              const targetIdx =
+                restoreIdx >= 0 ? Math.min(restoreIdx, nextIds.length) : nextIds.length;
+              nextIds.splice(targetIdx, 0, exerciseId);
+            }
+            const existingSetIds = new Set(current.sets.map((s) => s.id));
+            const missingSets = setsToRestore.filter((s) => !existingSetIds.has(s.id));
+            const nextSets = [...current.sets, ...missingSets].sort(
+              (a, b) => a.loggedAt - b.loggedAt,
+            );
+            return { exerciseIds: nextIds, sets: nextSets };
+          });
         },
       });
     }
@@ -245,11 +378,10 @@ export function WorkoutTab({ data, onNotify }: WorkoutTabProps) {
   const handleFinishWorkout = async () => {
     if (!activeWorkout) return;
     debouncedSaveNotes.cancel();
-    const ok = await safePutWorkout({
-      ...activeWorkout,
+    const ok = await safePatchWorkout(activeWorkout.id, () => ({
       notes: sessionNotesDraft,
       finishedAt: Date.now(),
-    });
+    }));
     if (ok) {
       onNotify('Тренировка сохранена, 1ПМ обновлён', 'success');
     }
@@ -271,8 +403,14 @@ export function WorkoutTab({ data, onNotify }: WorkoutTabProps) {
   if (activeWorkout) {
     const workingSetsCount = countSessionWorkingSets(activeWorkout.sets);
     const availableToAdd = exercises.filter(
-      (ex) => !activeWorkout.exerciseIds.includes(ex.id),
+      (ex) => !activeExerciseIds.includes(ex.id),
     );
+    const pendingDeleteExSets = confirmRemoveDeletedExId
+      ? activeWorkout.sets.filter((s) => s.exerciseId === confirmRemoveDeletedExId)
+      : [];
+    const pendingDeleteExName =
+      pendingDeleteExSets.find((s) => s.exerciseNameSnapshot)?.exerciseNameSnapshot ??
+      'Удалённое упражнение';
 
     return (
       <div className="space-y-3.5">
@@ -324,7 +462,9 @@ export function WorkoutTab({ data, onNotify }: WorkoutTabProps) {
                     min={25}
                     max={250}
                     onCommit={(bw) => {
-                      void safePutWorkout({ ...activeWorkout, bodyweightKg: bw });
+                      void safePatchWorkout(activeWorkout.id, (current) =>
+                        buildBodyweightUpdatePatch(current, bw, exercisesById),
+                      );
                     }}
                     ariaLabel="Собственный вес"
                     className="h-9 w-16 bg-transparent text-right font-mono text-sm font-semibold text-text-primary focus:outline-none"
@@ -339,7 +479,7 @@ export function WorkoutTab({ data, onNotify }: WorkoutTabProps) {
                 onChange={(e) => {
                   const val = e.target.value;
                   setSessionNotesDraft(val);
-                  debouncedSaveNotes.run(activeWorkout, val);
+                  debouncedSaveNotes.run(activeWorkout.id, val);
                 }}
                 placeholder="Заметка к сессии..."
                 className="h-11 rounded-xl border border-border-subtle bg-bg-input px-3 text-sm text-text-primary placeholder:text-text-faint sm:col-span-2"
@@ -349,24 +489,160 @@ export function WorkoutTab({ data, onNotify }: WorkoutTabProps) {
         </div>
 
         {/* Exercise Cards with Reordering (1 col on iPhone 13, 2 cols on PC) */}
-        {activeWorkout.exerciseIds.length === 0 ? (
+        {activeExerciseIds.length === 0 ? (
           <div className="rounded-2xl border border-dashed border-border-subtle bg-surface-alt p-6 text-center text-sm text-text-muted">
             Добавьте упражнения в эту тренировку
           </div>
         ) : (
           <div className="grid grid-cols-1 gap-3 lg:grid-cols-2 lg:items-start lg:gap-4">
-            {activeWorkout.exerciseIds.map((exId, idx) => {
+            {activeExerciseIds.map((exId, idx) => {
               const ex = exercisesById.get(exId);
-              if (!ex) return null;
+              if (!ex) {
+                const deletedSets = activeWorkout.sets.filter(
+                  (s) => s.exerciseId === exId,
+                );
+                const fallbackName =
+                  deletedSets.find((s) => s.exerciseNameSnapshot)
+                    ?.exerciseNameSnapshot ?? 'Удалённое упражнение';
+                const deletedWorkCount = countExerciseWorkingSets(deletedSets);
+                const workSeqByHand: Record<HandScope, number> = {
+                  both: 0,
+                  right: 0,
+                  left: 0,
+                };
+                return (
+                  <section
+                    key={exId}
+                    className="overflow-hidden rounded-2xl border border-border-subtle bg-surface"
+                  >
+                    <div className="flex items-start justify-between gap-1 px-3.5 py-3">
+                      <div className="min-w-0 flex-1">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="font-mono text-xs font-semibold text-text-faint">
+                            {idx + 1}.
+                          </span>
+                          <h3 className="text-[15px] font-semibold leading-snug text-text-primary">
+                            {fallbackName}
+                          </h3>
+                          <span className="rounded-md bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-amber-400">
+                            Удалено
+                          </span>
+                        </div>
+                        <div className="mt-0.5 font-mono text-xs text-text-muted">
+                          Раб. подходы: {deletedWorkCount}
+                        </div>
+                      </div>
+
+                      <div className="flex shrink-0 items-center">
+                        <button
+                          type="button"
+                          disabled={idx === 0}
+                          onClick={() => handleMoveExerciseInActive(idx, idx - 1)}
+                          aria-label="Переместить упражнение выше"
+                          className="flex h-11 w-10 items-center justify-center rounded-xl text-text-muted hover:bg-surface-hover hover:text-text-primary disabled:opacity-25 active:scale-95"
+                        >
+                          <ArrowUp className="h-4 w-4" />
+                        </button>
+                        <button
+                          type="button"
+                          disabled={idx >= activeExerciseIds.length - 1}
+                          onClick={() => handleMoveExerciseInActive(idx, idx + 1)}
+                          aria-label="Переместить упражнение ниже"
+                          className="flex h-11 w-10 items-center justify-center rounded-xl text-text-muted hover:bg-surface-hover hover:text-text-primary disabled:opacity-25 active:scale-95"
+                        >
+                          <ArrowDown className="h-4 w-4" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setConfirmRemoveDeletedExId(exId)}
+                          aria-label="Убрать упражнение из тренировки"
+                          className="flex h-11 w-10 items-center justify-center rounded-xl text-text-faint hover:bg-surface-hover hover:text-rose-400 active:scale-95"
+                        >
+                          <Trash2 className="h-4 w-4" />
+                        </button>
+                      </div>
+                    </div>
+
+                    {deletedSets.length > 0 && (
+                      <div className="space-y-1.5 border-t border-border-muted px-3.5 py-3">
+                        {deletedSets.map((set) => {
+                          if (!set.isWarmup) workSeqByHand[set.hand] += 1;
+                          const badgeText = set.isWarmup
+                            ? 'Р'
+                            : `#${workSeqByHand[set.hand]}`;
+                          return (
+                            <div
+                              key={set.id}
+                              className="flex items-center justify-between gap-2 rounded-xl border border-border-muted bg-surface-alt px-3 py-1.5 text-text-primary"
+                            >
+                              <div className="flex min-w-0 flex-wrap items-center gap-2 text-xs">
+                                <span className="w-6 font-mono text-text-muted">
+                                  {badgeText}
+                                </span>
+                                {set.hand !== 'both' && (
+                                  <span
+                                    className={`rounded px-1.5 py-0.5 text-[10px] font-bold ${
+                                      set.hand === 'right'
+                                        ? 'bg-sky-500/20 text-sky-400'
+                                        : 'bg-emerald-500/20 text-emerald-400'
+                                    }`}
+                                  >
+                                    {set.hand === 'right' ? 'П' : 'Л'}
+                                  </span>
+                                )}
+                                <span className="font-mono text-sm font-semibold">
+                                  {formatWeight(set.weight, set.bodyweightKg != null)} кг
+                                </span>
+                                <span className="font-mono text-sm text-text-secondary">
+                                  {set.isStatic ? `${set.reps}с` : `× ${set.reps}`}
+                                </span>
+                                {!set.isWarmup && set.rir !== null && (
+                                  <span className="rounded bg-surface-hover px-1.5 py-0.5 font-mono text-[11px] text-sky-400">
+                                    RIR {formatRir(set.rir)}
+                                  </span>
+                                )}
+                                {set.isWarmup && (
+                                  <span className="text-[11px] text-text-faint">
+                                    Разминка
+                                  </span>
+                                )}
+                                {set.tagNameSnapshot && (
+                                  <span
+                                    className={`rounded px-1.5 py-0.5 text-[11px] font-medium ${
+                                      set.isStatic
+                                        ? 'bg-violet-500/15 text-violet-400'
+                                        : 'bg-amber-500/15 text-amber-400'
+                                    }`}
+                                  >
+                                    {set.tagNameSnapshot}
+                                  </span>
+                                )}
+                              </div>
+                              <button
+                                type="button"
+                                onClick={() => handleDeleteSet(set.id)}
+                                aria-label="Удалить подход"
+                                className="flex h-11 w-10 shrink-0 items-center justify-center rounded-xl text-text-muted hover:text-rose-400 active:scale-95"
+                              >
+                                <Trash2 className="h-4 w-4" />
+                              </button>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </section>
+                );
+              }
               return (
                 <ExerciseLogCard
                   key={ex.id}
                   exercise={ex}
                   index={idx}
-                  totalExercises={activeWorkout.exerciseIds.length}
+                  totalExercises={activeExerciseIds.length}
                   session={activeWorkout}
                   allSessions={completedWorkouts}
-                  prescription={prescriptionsByExerciseId.get(ex.id) ?? null}
+                  prescription={activePrescriptionsByExerciseId.get(ex.id) ?? null}
                   globalRoundingStep={settings?.globalRoundingStep ?? 2.5}
                   onMoveUp={() => handleMoveExerciseInActive(idx, idx - 1)}
                   onMoveDown={() => handleMoveExerciseInActive(idx, idx + 1)}
@@ -423,6 +699,21 @@ export function WorkoutTab({ data, onNotify }: WorkoutTabProps) {
           onConfirm={handleCancelActiveWorkout}
         />
 
+        <ConfirmSheet
+          open={confirmRemoveDeletedExId !== null}
+          title="Убрать упражнение?"
+          description={`Будут удалены «${pendingDeleteExName}» и записанные подходы в этой сессии.`}
+          confirmLabel="Убрать"
+          onCancel={() => setConfirmRemoveDeletedExId(null)}
+          onConfirm={() => {
+            const targetId = confirmRemoveDeletedExId;
+            setConfirmRemoveDeletedExId(null);
+            if (targetId) {
+              void handleRemoveExerciseFromActive(targetId);
+            }
+          }}
+        />
+
         <BottomSheet
           open={addExerciseOpen}
           onClose={() => setAddExerciseOpen(false)}
@@ -472,16 +763,13 @@ export function WorkoutTab({ data, onNotify }: WorkoutTabProps) {
             <Sparkles className="mt-0.5 h-4 w-4 shrink-0 text-sky-400" />
             <div className="min-w-0 flex-1 space-y-2">
               <p className="text-xs text-text-primary">
-                <strong>Шаблон готов.</strong> Хотите загрузить 4-недельную демо-историю,
-                чтобы сразу увидеть графики?
+                <strong>Шаблон готов.</strong> Хотите заменить его на демо-набор с
+                4-недельной историей, чтобы сразу увидеть графики?
               </p>
               <div className="flex gap-2">
                 <button
                   type="button"
-                  onClick={async () => {
-                    await resetToDemoData();
-                    onNotify('Загружена демо-история', 'success');
-                  }}
+                  onClick={() => setConfirmLoadDemo(true)}
                   className="min-h-[44px] rounded-xl bg-btn-primary-bg px-3 text-xs font-semibold text-btn-primary-text active:scale-95"
                 >
                   Загрузить демо
@@ -622,15 +910,31 @@ export function WorkoutTab({ data, onNotify }: WorkoutTabProps) {
         )}
       </div>
 
+      <ConfirmSheet
+        open={confirmLoadDemo}
+        title="Заменить данные на демо?"
+        description="Текущие упражнения, дни, режимы, цели и настройки заменятся демо-шаблоном с историей."
+        confirmLabel="Загрузить демо"
+        destructive
+        onCancel={() => setConfirmLoadDemo(false)}
+        onConfirm={async () => {
+          setConfirmLoadDemo(false);
+          try {
+            await resetToDemoData();
+            onNotify('Загружены демо-данные', 'success');
+          } catch {
+            onNotify('Ошибка загрузки демо-данных', 'error');
+          }
+        }}
+      />
+
       <WorkoutDetailSheet
         session={inspectingWorkout}
         exercisesById={exercisesById}
         allExercises={exercises}
         globalRoundingStep={settings?.globalRoundingStep ?? 2.5}
         onClose={() => setInspectingWorkoutId(null)}
-        onUpdateSession={async (updated) => {
-          await safePutWorkout(updated);
-        }}
+        onPatchSession={(id, updater) => safePatchWorkout(id, updater)}
         onDeleteSession={async (id) => {
           try {
             await db.workouts.delete(id);

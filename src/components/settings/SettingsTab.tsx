@@ -8,6 +8,7 @@ import {
   FileSpreadsheet,
   Moon,
   Plus,
+  RefreshCw,
   RotateCcw,
   Sun,
   Trash2,
@@ -22,19 +23,22 @@ import {
   type BackupValidationResult,
 } from '../../db/backup';
 import {
+  cleanupDeletedExerciseTags,
   convertExerciseHistoryLaterality,
   createId,
   db,
   deleteExerciseSafely,
+  syncGoalsForExerciseLaterality,
 } from '../../db/database';
 import {
   clearDemoRecordsOnly,
-  resetToCleanTemplate,
+  clearWorkoutHistoryOnly,
   resetToDemoData,
 } from '../../db/seed';
 import { getTodayIsoDate } from '../../domain/analytics';
 import type { AppDataState } from '../../hooks/useAppData';
 import {
+  getExerciseTags,
   ROUNDING_STEPS,
   type AppSettings,
   type Exercise,
@@ -49,6 +53,10 @@ import { ProgramDayEditorSheet } from './ProgramDayEditorSheet';
 interface SettingsTabProps {
   data: AppDataState;
   onNotify: (text: string, tone?: 'info' | 'success' | 'error') => void;
+  updateAvailable?: boolean;
+  checkingUpdate?: boolean;
+  onCheckAndUpdate?: () => Promise<void> | void;
+  onForceHardRefresh?: () => Promise<void> | void;
 }
 
 function getCleanDayTitle(day: ProgramDay): string {
@@ -60,7 +68,14 @@ function getCleanDayTitle(day: ProgramDay): string {
   return stripped || name;
 }
 
-export function SettingsTab({ data, onNotify }: SettingsTabProps) {
+export function SettingsTab({
+  data,
+  onNotify,
+  updateAvailable = false,
+  checkingUpdate = false,
+  onCheckAndUpdate,
+  onForceHardRefresh,
+}: SettingsTabProps) {
   const { settings, exercises, programDays, workouts, goals, hasDemoRecords } = data;
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -98,6 +113,14 @@ export function SettingsTab({ data, onNotify }: SettingsTabProps) {
     payload: Omit<Exercise, 'id' | 'createdAt'> & { id?: string },
     options: { convertLateralityHistory: boolean },
   ) => {
+    const prevTags = editingExercise ? getExerciseTags(editingExercise) : [];
+    const nextTags = payload.tags ?? [];
+    const nextTagsById = new Map(nextTags.map((t) => [t.id, t]));
+    const removedTags = prevTags.filter((t) => !nextTagsById.has(t.id));
+    const newlyStaticTagIds = prevTags
+      .filter((t) => !t.isStatic && nextTagsById.get(t.id)?.isStatic)
+      .map((t) => t.id);
+
     const record: Exercise = {
       id: payload.id ?? createId('ex'),
       name: payload.name,
@@ -108,11 +131,18 @@ export function SettingsTab({ data, onNotify }: SettingsTabProps) {
       manualStart1RM: payload.manualStart1RM,
       manualStart1RMRight: payload.manualStart1RMRight,
       manualStart1RMLeft: payload.manualStart1RMLeft,
+      tags: nextTags,
       notes: payload.notes,
       createdAt: editingExercise?.createdAt ?? Date.now(),
     };
+    const lateralityChanged =
+      Boolean(editingExercise) && editingExercise!.laterality !== payload.laterality;
+
     try {
       await db.exercises.put(record);
+      if (payload.id && (removedTags.length > 0 || newlyStaticTagIds.length > 0)) {
+        await cleanupDeletedExerciseTags(payload.id, removedTags, newlyStaticTagIds);
+      }
       if (options.convertLateralityHistory && payload.id) {
         const converted = await convertExerciseHistoryLaterality(
           payload.id,
@@ -120,6 +150,9 @@ export function SettingsTab({ data, onNotify }: SettingsTabProps) {
         );
         onNotify(`Сохранено (конвертировано подходов: ${converted})`, 'success');
       } else {
+        if (lateralityChanged && payload.id) {
+          await syncGoalsForExerciseLaterality(payload.id, payload.laterality);
+        }
         onNotify(payload.id ? 'Упражнение обновлено' : 'Упражнение добавлено', 'success');
       }
       setEditingExercise(null);
@@ -246,7 +279,7 @@ export function SettingsTab({ data, onNotify }: SettingsTabProps) {
         await resetToDemoData();
         onNotify('Загружены демо-данные', 'success');
       } else if (confirmAction === 'clean') {
-        await resetToCleanTemplate();
+        await clearWorkoutHistoryOnly();
         onNotify('История очищена', 'info');
       }
     } catch {
@@ -420,6 +453,64 @@ export function SettingsTab({ data, onNotify }: SettingsTabProps) {
             </button>
           )}
         </section>
+
+        {/* 5. PWA App Updates (iOS / GitHub Pages) */}
+        {(onCheckAndUpdate || onForceHardRefresh) && (
+          <section className="space-y-2 rounded-2xl border border-border-subtle bg-surface p-3.5">
+            <div className="flex items-center justify-between gap-2 pb-1">
+              <div className="flex items-center gap-2">
+                <RefreshCw className="h-4 w-4 text-sky-400" />
+                <h2 className="text-xs font-semibold uppercase tracking-wider text-text-muted">
+                  Обновление приложения
+                </h2>
+              </div>
+              {updateAvailable && (
+                <span className="rounded-md bg-sky-500/15 px-2 py-0.5 text-[11px] font-semibold text-sky-400">
+                  Новая версия
+                </span>
+              )}
+            </div>
+
+            {onCheckAndUpdate && (
+              <button
+                type="button"
+                disabled={checkingUpdate}
+                onClick={() => {
+                  void onCheckAndUpdate();
+                }}
+                className={`flex min-h-[46px] w-full items-center justify-between rounded-xl border px-3.5 text-sm font-medium active:scale-[0.99] disabled:opacity-60 ${
+                  updateAvailable
+                    ? 'border-sky-500/50 bg-sky-500/15 text-sky-400'
+                    : 'border-border-subtle bg-bg-elevated text-text-primary hover:bg-surface-hover'
+                }`}
+              >
+                <span className="flex items-center gap-2.5">
+                  <RefreshCw
+                    className={`h-4 w-4 text-sky-400 ${checkingUpdate ? 'animate-spin' : ''}`}
+                  />
+                  {updateAvailable ? 'Установить обновление' : 'Проверить обновления'}
+                </span>
+                <span className="text-xs text-text-faint">
+                  {checkingUpdate ? 'Проверка...' : 'PWA'}
+                </span>
+              </button>
+            )}
+
+            {onForceHardRefresh && (
+              <button
+                type="button"
+                disabled={checkingUpdate}
+                onClick={() => {
+                  void onForceHardRefresh();
+                }}
+                className="flex min-h-[44px] w-full items-center justify-between rounded-xl border border-border-muted bg-bg-elevated/60 px-3.5 text-xs font-medium text-text-muted hover:bg-surface-hover hover:text-text-primary active:scale-[0.99] disabled:opacity-60"
+              >
+                <span>Сбросить кэш и перезагрузить</span>
+                <span className="text-[11px] text-text-faint">данные сохранятся</span>
+              </button>
+            )}
+          </section>
+        )}
       </div>
 
       {/* Right Column on PC: Program Days + Exercise Directory */}
@@ -547,10 +638,15 @@ export function SettingsTab({ data, onNotify }: SettingsTabProps) {
                       </span>
                     )}
                   </div>
-                  <div className="text-xs text-text-muted">
+                  <div className="truncate text-xs text-text-muted">
                     {ex.category}
                     {ex.includeBodyweight ? ' · +тело' : ''}
                     {ex.customRoundingStep ? ` · шаг ${ex.customRoundingStep} кг` : ''}
+                    {getExerciseTags(ex).length > 0
+                      ? ` · теги: ${getExerciseTags(ex)
+                          .map((t) => t.name)
+                          .join(', ')}`
+                      : ''}
                   </div>
                 </div>
                 <ChevronRight className="h-4 w-4 shrink-0 text-text-faint" />

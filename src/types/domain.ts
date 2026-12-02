@@ -3,20 +3,26 @@ export type Hand = 'right' | 'left';
 export type HandScope = 'both' | 'right' | 'left';
 export type AppTheme = 'dark' | 'light';
 
-export type ExerciseCategory =
-  | 'База'
-  | 'Армрестлинг'
-  | 'Жим'
-  | 'Тяга'
-  | 'Подсобка';
+export type ExerciseCategory = 'Армрестлинг' | 'База';
 
 export const EXERCISE_CATEGORIES: ExerciseCategory[] = [
-  'База',
   'Армрестлинг',
-  'Жим',
-  'Тяга',
-  'Подсобка',
+  'База',
 ];
+
+export function normalizeExerciseCategory(raw: unknown): ExerciseCategory {
+  return raw === 'Армрестлинг' ? 'Армрестлинг' : 'База';
+}
+
+export interface ExerciseTag {
+  id: string;
+  name: string;
+  /** True for isometric/static hold tags measured in seconds (excluded from 1RM & dynamic tonnage). */
+  isStatic: boolean;
+  manualStart1RM: number | null;
+  manualStart1RMRight: number | null;
+  manualStart1RMLeft: number | null;
+}
 
 export interface Exercise {
   id: string;
@@ -28,8 +34,21 @@ export interface Exercise {
   manualStart1RM: number | null;
   manualStart1RMRight: number | null;
   manualStart1RMLeft: number | null;
+  tags: ExerciseTag[];
   notes?: string;
   createdAt: number;
+}
+
+export function getExerciseTags(
+  exercise: Pick<Exercise, 'tags'> | null | undefined,
+): ExerciseTag[] {
+  return Array.isArray(exercise?.tags) ? exercise.tags : [];
+}
+
+export function getNonStaticExerciseTags(
+  exercise: Pick<Exercise, 'tags'> | null | undefined,
+): ExerciseTag[] {
+  return getExerciseTags(exercise).filter((t) => !t.isStatic);
 }
 
 export interface ProgramDay {
@@ -41,21 +60,18 @@ export interface ProgramDay {
   order: number;
 }
 
-export interface SetTags {
-  strap: boolean;   // Лямка
-  static: boolean;  // Статика
-  warmup: boolean;  // Разминка
-}
-
 export interface WorkoutSet {
   id: string;
   exerciseId: string;
   exerciseNameSnapshot?: string;
   hand: HandScope;
   weight: number;
-  reps: number;          // Повторения или секунды (при tags.static === true)
-  rir: number | null;    // null = «Не указывать»
-  tags: SetTags;
+  reps: number;                 // Повторения или секунды (при isStatic === true)
+  rir: number | null;           // null = «Не указывать» или разминочный подход
+  isWarmup: boolean;            // Системный вариант «Разминка» в разделе RIR
+  tagId: string | null;         // null = без пользовательского тега; иначе id из Exercise.tags
+  tagNameSnapshot?: string | null;
+  isStatic: boolean;            // true = статическое удержание (секунды, без расчёта 1ПМ)
   bodyweightKg?: number | null;
   loggedAt: number;
 }
@@ -134,6 +150,8 @@ export interface Goal {
   id: string;
   title: string;
   exerciseId: string | null;
+  /** null/undefined = base untagged 1RM; string = specific non-static ExerciseTag.id */
+  tagId?: string | null;
   hand: HandScope;
   targetValue: number;
   startValue: number;

@@ -21,6 +21,7 @@ const benchExercise: Exercise = {
   manualStart1RM: 90,
   manualStart1RMRight: null,
   manualStart1RMLeft: null,
+  tags: [],
   createdAt: 1,
 };
 
@@ -28,12 +29,13 @@ const pullupExercise: Exercise = {
   id: 'ex-pullup',
   name: 'Подтягивания с весом',
   laterality: 'bilateral',
-  category: 'Тяга',
+  category: 'База',
   includeBodyweight: true,
   customRoundingStep: 1.25,
   manualStart1RM: 115,
   manualStart1RMRight: null,
   manualStart1RMLeft: null,
+  tags: [],
   createdAt: 1,
 };
 
@@ -47,6 +49,24 @@ const pronationExercise: Exercise = {
   manualStart1RM: null,
   manualStart1RMRight: 42,
   manualStart1RMLeft: 38,
+  tags: [
+    {
+      id: 'tag-strap',
+      name: 'Лямка',
+      isStatic: false,
+      manualStart1RM: null,
+      manualStart1RMRight: 50,
+      manualStart1RMLeft: 46,
+    },
+    {
+      id: 'tag-static',
+      name: 'Удержание',
+      isStatic: true,
+      manualStart1RM: null,
+      manualStart1RMRight: null,
+      manualStart1RMLeft: null,
+    },
+  ],
   createdAt: 1,
 };
 
@@ -58,7 +78,10 @@ function makeSet(overrides: Partial<WorkoutSet> = {}): WorkoutSet {
     weight: 80,
     reps: 5,
     rir: 1,
-    tags: { strap: false, static: false, warmup: false },
+    isWarmup: false,
+    tagId: null,
+    tagNameSnapshot: null,
+    isStatic: false,
     loggedAt: 1000,
     ...overrides,
   };
@@ -151,14 +174,39 @@ describe('strict 1RM filtering rules', () => {
     expect(isHighRepEstimate(12, 5)).toBe(false);
   });
 
-  it('excludes sets with strap (Лямка), static (Статика), or warmup (Разминка) tags', () => {
-    const strapSet = makeSet({ tags: { strap: true, static: false, warmup: false } });
-    const staticSet = makeSet({ tags: { strap: false, static: true, warmup: false } });
-    const warmupSet = makeSet({ tags: { strap: false, static: false, warmup: true } });
+  it('excludes warmup and static sets while allowing non-static custom tags in their own 1RM stream', () => {
+    const staticSet = makeSet({
+      exerciseId: 'ex-pronation',
+      hand: 'right',
+      tagId: 'tag-static',
+      tagNameSnapshot: 'Удержание',
+      isStatic: true,
+    });
+    const warmupSet = makeSet({ isWarmup: true, rir: null });
+    const warmupWithCustomTag = makeSet({
+      exerciseId: 'ex-pronation',
+      hand: 'right',
+      isWarmup: true,
+      rir: null,
+      tagId: 'tag-strap',
+      tagNameSnapshot: 'Лямка',
+    });
+    const customTagSet = makeSet({
+      exerciseId: 'ex-pronation',
+      hand: 'right',
+      weight: 50,
+      reps: 5,
+      rir: 1,
+      tagId: 'tag-strap',
+      tagNameSnapshot: 'Лямка',
+    });
 
-    expect(calculateSetE1RM(strapSet, benchExercise)).toBeNull();
-    expect(calculateSetE1RM(staticSet, benchExercise)).toBeNull();
+    expect(calculateSetE1RM(staticSet, pronationExercise)).toBeNull();
     expect(calculateSetE1RM(warmupSet, benchExercise)).toBeNull();
+    expect(calculateSetE1RM(warmupWithCustomTag, pronationExercise)).toBeNull();
+    expect(calculateSetE1RM(customTagSet, pronationExercise)).toBe(
+      calculateFormulaE1RM(50, 5, 1),
+    );
   });
 
   it('adds user bodyweight when includeBodyweight is enabled and records addedE1RM with set bodyweight', () => {
@@ -189,19 +237,39 @@ describe('strict 1RM filtering rules', () => {
   });
 });
 
-describe('independent hand calculation for unilateral exercises', () => {
-  it('tracks Right and Left hands strictly separately and ignores excluded sets', () => {
+describe('independent hand & custom tag calculation for exercises', () => {
+  it('tracks Right and Left hands strictly separately per tag (untagged vs custom tag) and ignores static/warmup/no-RIR sets', () => {
     const sessions: WorkoutSession[] = [
       makeSession('s1', '2026-11-20', [
         makeSet({ exerciseId: 'ex-pronation', hand: 'right', weight: 40, reps: 5, rir: 1 }),
         makeSet({ exerciseId: 'ex-pronation', hand: 'left', weight: 32, reps: 5, rir: 1 }),
         makeSet({
           exerciseId: 'ex-pronation',
+          hand: 'right',
+          weight: 52,
+          reps: 5,
+          rir: 1,
+          tagId: 'tag-strap',
+          tagNameSnapshot: 'Лямка',
+        }),
+        makeSet({
+          exerciseId: 'ex-pronation',
           hand: 'left',
-          weight: 50,
+          weight: 48,
           reps: 5,
           rir: 0,
-          tags: { strap: true, static: false, warmup: false },
+          tagId: 'tag-strap',
+          tagNameSnapshot: 'Лямка',
+        }),
+        makeSet({
+          exerciseId: 'ex-pronation',
+          hand: 'right',
+          weight: 60,
+          reps: 20,
+          rir: 0,
+          tagId: 'tag-static',
+          tagNameSnapshot: 'Удержание',
+          isStatic: true,
         }),
         makeSet({ exerciseId: 'ex-pronation', hand: 'right', weight: 55, reps: 8, rir: null }),
       ]),
@@ -211,11 +279,35 @@ describe('independent hand calculation for unilateral exercises', () => {
       referenceDateIso: '2026-11-22',
     });
     expect(snapshot.both).toBeNull();
+    // Base (untagged) 1RM is NOT polluted by tag-strap or static sets
     expect(snapshot.right?.current).toBe(calculateFormulaE1RM(40, 5, 1));
     expect(snapshot.left?.current).toBe(calculateFormulaE1RM(32, 5, 1));
     expect(snapshot.asymmetryPercent).toBe(
       calculateAsymmetryPercent(snapshot.right!.current, snapshot.left!.current),
     );
+
+    // Custom non-static tag has its own independent 1RM & asymmetry
+    const strapSnap = snapshot.byTagId['tag-strap'];
+    expect(strapSnap).toBeDefined();
+    expect(strapSnap.right?.current).toBe(calculateFormulaE1RM(52, 5, 1));
+    expect(strapSnap.left?.current).toBe(calculateFormulaE1RM(48, 5, 0));
+    expect(strapSnap.asymmetryPercent).toBe(
+      calculateAsymmetryPercent(strapSnap.right!.current, strapSnap.left!.current),
+    );
+
+    // Static tag has no 1RM snapshot entry
+    expect(snapshot.byTagId['tag-static']).toBeUndefined();
+  });
+
+  it('uses per-tag manualStart1RM when a custom tag has no logged sessions yet', () => {
+    const snapshot = getExercise1RMSnapshot(pronationExercise, [], 85, {
+      referenceDateIso: '2026-11-22',
+    });
+    expect(snapshot.right?.current).toBe(42);
+    expect(snapshot.left?.current).toBe(38);
+    expect(snapshot.byTagId['tag-strap']?.right?.current).toBe(50);
+    expect(snapshot.byTagId['tag-strap']?.right?.source).toBe('manual');
+    expect(snapshot.byTagId['tag-strap']?.left?.current).toBe(46);
   });
 });
 

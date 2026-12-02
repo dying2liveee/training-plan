@@ -9,13 +9,45 @@ const bench: Exercise = {
   id: 'ex-bench',
   name: 'Жим лёжа',
   laterality: 'bilateral',
-  category: 'Жим',
+  category: 'База',
   includeBodyweight: false,
   customRoundingStep: 5,
   manualStart1RM: 100,
   manualStart1RMRight: null,
   manualStart1RMLeft: null,
+  tags: [],
   createdAt: 1,
+};
+
+const wristWithTags: Exercise = {
+  id: 'ex-wrist',
+  name: 'Сгибание кисти',
+  laterality: 'unilateral',
+  category: 'Армрестлинг',
+  includeBodyweight: false,
+  customRoundingStep: 1.25,
+  manualStart1RM: null,
+  manualStart1RMRight: 48,
+  manualStart1RMLeft: 45,
+  tags: [
+    {
+      id: 'tag-strap',
+      name: 'Лямка',
+      isStatic: false,
+      manualStart1RM: null,
+      manualStart1RMRight: 54,
+      manualStart1RMLeft: 50,
+    },
+    {
+      id: 'tag-static',
+      name: 'Удержание',
+      isStatic: true,
+      manualStart1RM: null,
+      manualStart1RMRight: null,
+      manualStart1RMLeft: null,
+    },
+  ],
+  createdAt: 2,
 };
 
 describe('SetEditorForm UI behavior', () => {
@@ -46,7 +78,10 @@ describe('SetEditorForm UI behavior', () => {
       weight: 10,
       reps: 6,
       rir: 2,
-      tags: { strap: false, static: false, warmup: false },
+      isWarmup: false,
+      tagId: null,
+      tagNameSnapshot: null,
+      isStatic: false,
     });
   });
 
@@ -69,40 +104,94 @@ describe('SetEditorForm UI behavior', () => {
     expect(screen.getByText(/приближённая/i)).toBeInTheDocument();
   });
 
-  it('hides RIR selector and clears RIR to null when Warmup tag is enabled', async () => {
+  it('keeps RIR section visible with Warmup option and allows combining Warmup with a custom exercise tag', async () => {
     const user = userEvent.setup();
     const onSubmit = vi.fn();
 
     render(
       <SetEditorForm
-        exercise={bench}
-        hand="both"
-        roundingStep={2.5}
+        exercise={wristWithTags}
+        hand="right"
+        roundingStep={1.25}
         bodyweightKg={85}
         onSubmit={onSubmit}
       />,
     );
 
-    await user.type(screen.getByLabelText('Вес'), '60');
-    await user.type(screen.getByLabelText('Повторения'), '10');
-    await user.click(screen.getByRole('button', { name: '2' }));
-    expect(screen.getByText(/RIR \(в запасе\)/i)).toBeInTheDocument();
+    // No "Без тега" button should exist
+    expect(screen.queryByRole('button', { name: /Без тега/i })).not.toBeInTheDocument();
 
-    // Enable Warmup -> RIR selector disappears
+    await user.type(screen.getByLabelText('Вес'), '30');
+    await user.type(screen.getByLabelText('Повторения'), '10');
+    // Select Warmup in RIR section AND custom tag "Лямка" at the same time
     await user.click(screen.getByRole('button', { name: 'Разминка' }));
-    expect(screen.queryByText(/RIR \(в запасе\)/i)).not.toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Лямка' }));
+
+    // RIR section stays visible so switching back to numeric RIR is 1 tap
+    expect(screen.getByText(/RIR \(в запасе\)/i)).toBeInTheDocument();
+    expect(screen.queryByText(/1ПМ ≈/i)).not.toBeInTheDocument();
 
     await user.click(screen.getByRole('button', { name: /Записать подход/i }));
     expect(onSubmit).toHaveBeenCalledWith({
-      weight: 60,
+      weight: 30,
       reps: 10,
       rir: null,
-      tags: { strap: false, static: false, warmup: true },
+      isWarmup: true,
+      tagId: 'tag-strap',
+      tagNameSnapshot: 'Лямка',
+      isStatic: false,
     });
 
-    // Disabling Warmup brings RIR selector back (with cleared RIR)
-    await user.click(screen.getByRole('button', { name: 'Разминка' }));
-    expect(screen.getByText(/RIR \(в запасе\)/i)).toBeInTheDocument();
+    // Switch back from Warmup to RIR 2 -> keeps "Лямка" active and computes 1RM preview
+    await user.click(screen.getByRole('button', { name: '2' }));
+    expect(screen.getByText(/1ПМ ≈/i)).toBeInTheDocument();
+
+    // Tap "Лямка" again to deselect it (untagged)
+    await user.click(screen.getByRole('button', { name: 'Лямка' }));
+    await user.click(screen.getByRole('button', { name: /Записать подход/i }));
+    expect(onSubmit).toHaveBeenLastCalledWith({
+      weight: 30,
+      reps: 10,
+      rir: 2,
+      isWarmup: false,
+      tagId: null,
+      tagNameSnapshot: null,
+      isStatic: false,
+    });
+  });
+
+  it('switches reps label to Секунды and suppresses 1RM when a static custom tag is selected', async () => {
+    const user = userEvent.setup();
+    const onSubmit = vi.fn();
+
+    render(
+      <SetEditorForm
+        exercise={wristWithTags}
+        hand="right"
+        roundingStep={1.25}
+        bodyweightKg={85}
+        onSubmit={onSubmit}
+      />,
+    );
+
+    await user.click(screen.getByRole('button', { name: /Удержание/i }));
+    expect(screen.getByLabelText('Секунды')).toBeInTheDocument();
+
+    await user.type(screen.getByLabelText('Вес'), '35');
+    await user.type(screen.getByLabelText('Секунды'), '20');
+    await user.click(screen.getByRole('button', { name: '1' }));
+
+    expect(screen.queryByText(/1ПМ ≈/i)).not.toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: /Записать подход/i }));
+    expect(onSubmit).toHaveBeenCalledWith({
+      weight: 35,
+      reps: 20,
+      rir: 1,
+      isWarmup: false,
+      tagId: 'tag-static',
+      tagNameSnapshot: 'Удержание',
+      isStatic: true,
+    });
   });
 
   it('supports RIR 5+ without 1RM preview and submits rir=5', async () => {
@@ -131,7 +220,10 @@ describe('SetEditorForm UI behavior', () => {
       weight: 60,
       reps: 8,
       rir: 5,
-      tags: { strap: false, static: false, warmup: false },
+      isWarmup: false,
+      tagId: null,
+      tagNameSnapshot: null,
+      isStatic: false,
     });
   });
 
@@ -143,9 +235,11 @@ describe('SetEditorForm UI behavior', () => {
       id: 'ex-pronation',
       name: 'Пронация с ремнём',
       laterality: 'unilateral',
+      category: 'Армрестлинг',
       manualStart1RM: null,
       manualStart1RMRight: 40,
       manualStart1RMLeft: 38,
+      tags: [],
     };
 
     render(
@@ -172,9 +266,135 @@ describe('SetEditorForm UI behavior', () => {
         weight: 32.5,
         reps: 8,
         rir: null,
-        tags: { strap: false, static: false, warmup: false },
+        isWarmup: false,
+        tagId: null,
+        tagNameSnapshot: null,
+        isStatic: false,
       },
       { applyToBothHands: true },
     );
+  });
+
+  it('preserves user edits when parent rerenders with a new inline initialValues object of equal values', async () => {
+    const user = userEvent.setup();
+    const onSubmit = vi.fn();
+
+    const { rerender } = render(
+      <SetEditorForm
+        exercise={bench}
+        hand="both"
+        roundingStep={2.5}
+        bodyweightKg={85}
+        initialValues={{
+          weight: 70,
+          reps: 8,
+          rir: 2,
+          isWarmup: false,
+          tagId: null,
+          tagNameSnapshot: null,
+          isStatic: false,
+        }}
+        onSubmit={onSubmit}
+      />,
+    );
+
+    const weightInput = screen.getByLabelText('Вес') as HTMLInputElement;
+    await user.clear(weightInput);
+    await user.type(weightInput, '82.5');
+    expect(weightInput.value).toBe('82.5');
+
+    // Simulate parent rerender (e.g., Toast auto-dismiss) creating a fresh inline initialValues object
+    rerender(
+      <SetEditorForm
+        exercise={bench}
+        hand="both"
+        roundingStep={2.5}
+        bodyweightKg={85}
+        initialValues={{
+          weight: 70,
+          reps: 8,
+          rir: 2,
+          isWarmup: false,
+          tagId: null,
+          tagNameSnapshot: null,
+          isStatic: false,
+        }}
+        onSubmit={onSubmit}
+      />,
+    );
+
+    expect(weightInput.value).toBe('82.5');
+  });
+
+  it('rejects malformed or empty weight on non-bodyweight exercises instead of silently logging 0 kg', async () => {
+    const user = userEvent.setup();
+    const onSubmit = vi.fn();
+
+    render(
+      <SetEditorForm
+        exercise={bench}
+        hand="both"
+        roundingStep={2.5}
+        bodyweightKg={85}
+        onSubmit={onSubmit}
+      />,
+    );
+
+    const weightInput = screen.getByLabelText('Вес');
+    const repsInput = screen.getByLabelText('Повторения');
+    await user.type(repsInput, '8');
+
+    // Empty weight on non-bodyweight exercise must fail validation
+    await user.click(screen.getByRole('button', { name: /Записать подход/i }));
+    expect(onSubmit).not.toHaveBeenCalled();
+    expect(screen.getByRole('alert')).toHaveTextContent(/корректный вес/i);
+
+    // Malformed weight like "70..5" must fail validation (not log 0 kg)
+    await user.type(weightInput, '70..5');
+    await user.click(screen.getByRole('button', { name: /Записать подход/i }));
+    expect(onSubmit).not.toHaveBeenCalled();
+    expect(screen.getByRole('alert')).toHaveTextContent(/корректный вес/i);
+
+    // Valid comma-decimal weight passes
+    await user.clear(weightInput);
+    await user.type(weightInput, '72,5');
+    await user.click(screen.getByRole('button', { name: /Записать подход/i }));
+    expect(onSubmit).toHaveBeenCalledWith(
+      expect.objectContaining({ weight: 72.5, reps: 8 }),
+    );
+  });
+
+  it('allows empty added weight (+0 kg) on includeBodyweight exercises while rejecting malformed input', async () => {
+    const user = userEvent.setup();
+    const onSubmit = vi.fn();
+    const pullup: Exercise = {
+      ...bench,
+      id: 'ex-pullup',
+      name: 'Подтягивания',
+      includeBodyweight: true,
+    };
+
+    render(
+      <SetEditorForm
+        exercise={pullup}
+        hand="both"
+        roundingStep={1.25}
+        bodyweightKg={85}
+        onSubmit={onSubmit}
+      />,
+    );
+
+    const weightInput = screen.getByLabelText('Вес');
+    await user.type(screen.getByLabelText('Повторения'), '8');
+
+    // Empty added weight -> bodyweight-only (+0 kg)
+    await user.click(screen.getByRole('button', { name: /Записать подход/i }));
+    expect(onSubmit).toHaveBeenCalledWith(expect.objectContaining({ weight: 0, reps: 8 }));
+
+    onSubmit.mockClear();
+    await user.type(weightInput, '10..5');
+    await user.click(screen.getByRole('button', { name: /Записать подход/i }));
+    expect(onSubmit).not.toHaveBeenCalled();
+    expect(screen.getByRole('alert')).toHaveTextContent(/корректный вес/i);
   });
 });

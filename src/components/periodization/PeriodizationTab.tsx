@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   ChevronDown,
   ChevronRight,
@@ -29,6 +29,7 @@ import type { AppDataState } from '../../hooks/useAppData';
 import { useDebouncedCallback } from '../../hooks/useDebouncedCallback';
 import {
   formatRir,
+  getNonStaticExerciseTags,
   type Exercise,
   type ExercisePeriodizationOverride,
   type PeriodizationCycle,
@@ -63,30 +64,66 @@ export function PeriodizationTab({ data, onNotify }: PeriodizationTabProps) {
   } = data;
 
   const [localCycle, setLocalCycle] = useState<PeriodizationCycle | null>(activeCycle);
+  const localCycleRef = useRef(localCycle);
+  localCycleRef.current = localCycle;
+  const localVersionRef = useRef(0);
+  const persistedVersionRef = useRef(0);
+  const inFlightWritesRef = useRef(0);
 
-  useEffect(() => {
-    setLocalCycle(activeCycle);
-  }, [activeCycle]);
-
-  const persistCycleImmediate = async (next: PeriodizationCycle) => {
-    setLocalCycle(next);
+  const writeCycleToDb = async (next: PeriodizationCycle, version: number) => {
+    inFlightWritesRef.current += 1;
     try {
       await db.cycles.put({ ...next, updatedAt: Date.now() });
+      if (version > persistedVersionRef.current) {
+        persistedVersionRef.current = version;
+      }
     } catch {
       onNotify('Ошибка сохранения режима', 'error');
+    } finally {
+      inFlightWritesRef.current = Math.max(0, inFlightWritesRef.current - 1);
     }
   };
 
   const debouncedPersistCycle = useDebouncedCallback(
-    async (next: PeriodizationCycle) => {
-      try {
-        await db.cycles.put({ ...next, updatedAt: Date.now() });
-      } catch {
-        onNotify('Ошибка сохранения режима', 'error');
-      }
+    async (next: PeriodizationCycle, version: number) => {
+      await writeCycleToDb(next, version);
     },
     220,
   );
+  const cancelDebouncedPersist = debouncedPersistCycle.cancel;
+
+  useEffect(() => {
+    if (!activeCycle) {
+      setLocalCycle(null);
+      return;
+    }
+    if (localCycleRef.current?.id !== activeCycle.id) {
+      cancelDebouncedPersist();
+      persistedVersionRef.current = localVersionRef.current;
+      setLocalCycle(activeCycle);
+      return;
+    }
+    if (
+      localVersionRef.current > persistedVersionRef.current ||
+      inFlightWritesRef.current > 0
+    ) {
+      return;
+    }
+    setLocalCycle(activeCycle);
+  }, [activeCycle, cancelDebouncedPersist]);
+
+  const scheduleCycleEdit = (next: PeriodizationCycle) => {
+    const version = ++localVersionRef.current;
+    setLocalCycle(next);
+    debouncedPersistCycle.run(next, version);
+  };
+
+  const persistCycleImmediate = async (next: PeriodizationCycle) => {
+    debouncedPersistCycle.cancel();
+    const version = ++localVersionRef.current;
+    setLocalCycle(next);
+    await writeCycleToDb(next, version);
+  };
 
   if (!localCycle || !settings) return null;
 
@@ -95,12 +132,10 @@ export function PeriodizationTab({ data, onNotify }: PeriodizationTabProps) {
       ...localCycle,
       weeks: localCycle.weeks.map((w, i) => (i === idx ? updatedWeek : w)),
     };
-    setLocalCycle(next);
-    debouncedPersistCycle.run(next);
+    scheduleCycleEdit(next);
   };
 
   const handleSelectWeek = (idx: number) => {
-    debouncedPersistCycle.flush();
     void persistCycleImmediate({
       ...localCycle,
       activeWeekIndex: idx,
@@ -114,7 +149,6 @@ export function PeriodizationTab({ data, onNotify }: PeriodizationTabProps) {
       onNotify(`Максимум ${MAX_CYCLE_WEEKS} недель в режиме`, 'error');
       return;
     }
-    debouncedPersistCycle.flush();
     const newWeek = createNewPeriodizationWeek(localCycle.weeks.length, 'load');
     void persistCycleImmediate(addWeekToCycle(localCycle, newWeek));
     onNotify('Неделя добавлена', 'success');
@@ -122,18 +156,15 @@ export function PeriodizationTab({ data, onNotify }: PeriodizationTabProps) {
 
   const handleRemoveWeek = (idx: number) => {
     if (localCycle.weeks.length <= MIN_CYCLE_WEEKS) return;
-    debouncedPersistCycle.flush();
     void persistCycleImmediate(removeWeekFromCycle(localCycle, idx));
     onNotify('Неделя удалена', 'info');
   };
 
   const handleMoveWeek = (from: number, to: number) => {
-    debouncedPersistCycle.flush();
     void persistCycleImmediate(reorderWeeksInCycle(localCycle, from, to));
   };
 
   const handleAdvanceWeek = () => {
-    debouncedPersistCycle.flush();
     const next = advanceCycleWeek(localCycle, getTodayIsoDate());
     void persistCycleImmediate(next);
     onNotify(
@@ -143,14 +174,12 @@ export function PeriodizationTab({ data, onNotify }: PeriodizationTabProps) {
   };
 
   const handleStartNewCycle = () => {
-    debouncedPersistCycle.flush();
     const next = startNewCycle(localCycle, getTodayIsoDate());
     void persistCycleImmediate(next);
     onNotify(`Начат цикл #${next.cycleNumber}`, 'success');
   };
 
   const handleApply3Plus1Preset = () => {
-    debouncedPersistCycle.cancel();
     const preset = createDefault3Plus1Cycle(
       getTodayIsoDate(),
       localCycle.id,
@@ -223,7 +252,6 @@ export function PeriodizationTab({ data, onNotify }: PeriodizationTabProps) {
     exerciseId: string,
     override: ExercisePeriodizationOverride,
   ) => {
-    debouncedPersistCycle.flush();
     void persistCycleImmediate({
       ...localCycle,
       exerciseOverrides: {
@@ -315,9 +343,7 @@ export function PeriodizationTab({ data, onNotify }: PeriodizationTabProps) {
                 type="text"
                 value={localCycle.name}
                 onChange={(e) => {
-                  const next = { ...localCycle, name: e.target.value };
-                  setLocalCycle(next);
-                  debouncedPersistCycle.run(next);
+                  scheduleCycleEdit({ ...localCycle, name: e.target.value });
                 }}
                 aria-label="Название режима периодизации"
                 placeholder="Название режима"
@@ -407,12 +433,14 @@ export function PeriodizationTab({ data, onNotify }: PeriodizationTabProps) {
           <input
             type="checkbox"
             checked={localCycle.autoAdvanceWeekly}
-            onChange={(e) =>
+            onChange={(e) => {
+              const enabled = e.target.checked;
               void persistCycleImmediate({
                 ...localCycle,
-                autoAdvanceWeekly: e.target.checked,
-              })
-            }
+                autoAdvanceWeekly: enabled,
+                ...(enabled ? { weekStartedAt: getTodayIsoDate() } : {}),
+              });
+            }}
             className="h-4 w-4 accent-sky-400"
           />
         </label>
@@ -485,6 +513,7 @@ export function PeriodizationTab({ data, onNotify }: PeriodizationTabProps) {
               {exercises.map((ex) => {
                 const rx = prescriptionsByExerciseId.get(ex.id);
                 if (!rx) return null;
+                const nonStaticTags = getNonStaticExerciseTags(ex);
                 const repsText =
                   rx.week.targetRepsMin === rx.week.targetRepsMax
                     ? `${rx.week.targetRepsMin}`
@@ -495,7 +524,7 @@ export function PeriodizationTab({ data, onNotify }: PeriodizationTabProps) {
                     : `${rx.week.effectivePercentMin}–${rx.week.effectivePercentMax}%`;
 
                 return (
-                  <div key={ex.id} className="space-y-1 py-2.5">
+                  <div key={ex.id} className="space-y-1.5 py-2.5">
                     <div className="flex items-center justify-between gap-2">
                       <span className="truncate text-sm font-medium text-text-primary">
                         {ex.name}
@@ -539,6 +568,50 @@ export function PeriodizationTab({ data, onNotify }: PeriodizationTabProps) {
                         )}
                       </div>
                     </div>
+
+                    {/* Per-tag working weights (using each tag's own 1RM) */}
+                    {nonStaticTags.length > 0 && (
+                      <div className="space-y-1 pt-0.5">
+                        {nonStaticTags.map((tag) => {
+                          const tagRx = rx.byTagId[tag.id];
+                          if (!tagRx) return null;
+                          return (
+                            <div
+                              key={tag.id}
+                              className="flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5 rounded-lg bg-bg-elevated/70 px-2 py-1 text-xs"
+                            >
+                              <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-400">
+                                {tag.name}
+                              </span>
+                              <div className="whitespace-nowrap font-mono text-xs font-semibold text-text-primary">
+                                {ex.laterality === 'bilateral' ? (
+                                  <span>
+                                    {formatWeight(
+                                      tagRx.both?.recommendedWeight ?? null,
+                                      ex.includeBodyweight,
+                                    )}{' '}
+                                    кг
+                                  </span>
+                                ) : (
+                                  <span className="inline-flex items-center gap-1.5">
+                                    <span className="text-sky-400">
+                                      П {formatWeight(tagRx.right?.recommendedWeight ?? null)}
+                                    </span>
+                                    <span className="text-text-faint">/</span>
+                                    <span className="text-emerald-400">
+                                      Л {formatWeight(tagRx.left?.recommendedWeight ?? null)}
+                                    </span>
+                                    <span className="text-[11px] font-normal text-text-muted">
+                                      кг
+                                    </span>
+                                  </span>
+                                )}
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
                   </div>
                 );
               })}

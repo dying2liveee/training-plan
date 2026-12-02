@@ -165,17 +165,7 @@ export function useAppData(): AppDataState {
 
   const completedWorkouts = useMemo(() => {
     const finished = (workouts ?? []).filter((w) => w.finishedAt !== null);
-    const sig = finished
-      .map(
-        (w) =>
-          `${w.id}:${w.date}:${w.finishedAt}:${w.bodyweightKg}:${w.sets.length}:${w.sets
-            .map(
-              (s) =>
-                `${s.id}_${s.weight}_${s.reps}_${s.rir}_${s.hand}_${s.tags.strap}${s.tags.static}${s.tags.warmup}`,
-            )
-            .join(',')}`,
-      )
-      .join('|');
+    const sig = JSON.stringify(finished);
     if (sig === completedCacheRef.current.sig) {
       return completedCacheRef.current.list;
     }
